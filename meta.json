@@ -1,0 +1,28 @@
+{
+  "$schema": "https://dl.viam.dev/module.schema.json",
+  "module_id": "vijayapt:spotify-viz",
+  "visibility": "private",
+  "url": "https://github.com/vijayvuyyuru/spotifyViz",
+  "description": "Modular generic service: spotify-viz",
+  "models": [
+    {
+      "api": "rdk:service:generic",
+      "model": "vijayapt:spotify-viz:spotify-viz",
+      "short_description": "A generic service that gets spotify album art and sets colors.",
+      "markdown_link": "README.md#model-vijayaptspotify-vizspotify-viz"
+    }
+  ],
+  "applications": null,
+  "markdown_link": "README.md",
+  "entrypoint": "dist/main",
+  "first_run": "",
+  "build": {
+    "build": "./build.sh",
+    "setup": "./setup.sh",
+    "path": "dist/archive.tar.gz",
+    "arch": [
+      "linux/amd64",
+      "linux/arm64"
+    ]
+  }
+}

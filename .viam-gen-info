@@ -1,0 +1,13 @@
+{
+  "module_name": "spotify-viz",
+  "namespace": "vijayapt",
+  "language": "python",
+  "resource_type": "service",
+  "resource_subtype": "generic",
+  "model_name": "spotify-viz",
+  "enable_cloud_build": true,
+  "initialize_git": false,
+  "generator_version": "0.1.0",
+  "generated_on": "2025-05-03T21:17:41.963774Z",
+  "module_readme_link": "README.md"
+}
