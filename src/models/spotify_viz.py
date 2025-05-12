@@ -1,6 +1,7 @@
 from typing import ClassVar, Final, Mapping, Optional, Sequence
 import threading
 import time
+import asyncio
 
 from io import BytesIO
 import requests
@@ -40,6 +41,7 @@ class SpotifyViz(Generic, EasyResource):
     _visualization_thread = None
     _stop_event = threading.Event()
     _visualization_interval = 5.0
+    _loop = None
 
     def blur_image(self, image: Image.Image, blur_radius: float = 3.0) -> Image.Image:
         return image.filter(ImageFilter.GaussianBlur(radius=blur_radius))
@@ -181,11 +183,12 @@ class SpotifyViz(Generic, EasyResource):
         
         await self.led_module.do_command(led_commands)
         
-    async def _visualization_loop(self):
+    def _visualization_loop(self):
         """Background thread that runs the visualization at regular intervals."""
+        asyncio.set_event_loop(self._loop)
         while not self._stop_event.is_set():
             try:
-                await self.visualize()
+                self._loop.run_until_complete(self.visualize())
             except Exception as e:
                 self.logger.error(f"Error in visualization loop: {e}")
             time.sleep(self._visualization_interval)
@@ -210,6 +213,8 @@ class SpotifyViz(Generic, EasyResource):
         if self._visualization_thread and self._visualization_thread.is_alive():
             self._stop_event.set()
             self._visualization_thread.join(timeout=10.0)
+            if self._loop and self._loop.is_running():
+                self._loop.stop()
             self.logger.info("Stopped visualization thread")
 
     @classmethod
@@ -276,6 +281,10 @@ class SpotifyViz(Generic, EasyResource):
         """
         # Stop existing visualization thread if running
         self._stop_visualization_thread()
+
+        # Initialize event loop if not already done
+        if self._loop is None:
+            self._loop = asyncio.new_event_loop()
 
         # Update visualization interval from config if provided
         self._visualization_interval = config.attributes["interval"]
