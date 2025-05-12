@@ -31,19 +31,15 @@ class SpotifyViz(Generic, EasyResource):
         ModelFamily("vijayapt", "spotify-viz"), "spotify-viz"
     )
 
-    led_module: GenericComponent
-    cache_path: str
-    spotify_client: spotipy.Spotify
-    current_album_image_url: str
+    led_module: GenericComponent = None
+    cache_path: str = ""
+    spotify_client: spotipy.Spotify = None
+    current_album_image_url: str = ""
 
     # Default visualization interval in seconds
-    DEFAULT_VISUALIZATION_INTERVAL: ClassVar[float] = 5.0
-
-    def __init__(self):
-        super().__init__()
-        self._visualization_thread = None
-        self._stop_event = threading.Event()
-        self._visualization_interval = self.DEFAULT_VISUALIZATION_INTERVAL
+    _visualization_thread = None
+    _stop_event = threading.Event()
+    _visualization_interval = 5.0
 
     def blur_image(self, image: Image.Image, blur_radius: float = 3.0) -> Image.Image:
         return image.filter(ImageFilter.GaussianBlur(radius=blur_radius))
