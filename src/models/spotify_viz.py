@@ -25,6 +25,28 @@ from viam.utils import ValueTypes
 import os
 from datetime import datetime
 
+off_command = {
+    "0": {
+        "set_animation": "solid",
+        "color": "black",
+        "speed": 0.001,
+        "tail_length": 144,
+        "spacing": 5,
+    },
+    "1": {
+        "set_animation": "solid",
+        "color": "black",
+        "speed": 0.001,
+        "tail_length": 144,
+    },
+    "2": {
+        "set_animation": "solid",
+        "color": "black",
+        "speed": 0.001,
+        "tail_length": 144,
+    },
+}
+
 
 class SpotifyViz(Generic, EasyResource):
     # To enable debug-level logging, either run viam-server with the --debug option,
@@ -118,7 +140,7 @@ class SpotifyViz(Generic, EasyResource):
                     break
 
         return dominant_colors
-    
+
     def generate_do_command(self, enhanced_colors: list):
         should_comet = False
         if len(enhanced_colors) < 3:
@@ -127,10 +149,10 @@ class SpotifyViz(Generic, EasyResource):
             if len(enhanced_colors) <= 1:
                 should_comet = True
             most_common_color = enhanced_colors[0]
-            
+
             while len(enhanced_colors) < 3:
                 enhanced_colors.append(most_common_color)
-            
+
         led_commands = {}
         speed = random.uniform(0.001, 0.005)
         tail_length = random.randint(70, 144)
@@ -145,30 +167,26 @@ class SpotifyViz(Generic, EasyResource):
                     animation_type = random.choice(["pulse", "pulse", "comet"])
                 else:
                     animation_type = "pulse"
-            
-            command = {
-                "set_animation": animation_type,
-                "color": color,
-                "speed": speed
-            }                    
-            
+
+            command = {"set_animation": animation_type, "color": color, "speed": speed}
+
             # Set speed based on animation type
             if animation_type == "pulse":
                 command["speed"] = 0.001
                 command["period"] = random.randint(5, 15)
             else:  # comet
                 command["tail_length"] = tail_length
-            
+
             led_commands[str(i)] = command
         return led_commands
-    
 
     async def visualize(self):
         # Check if current time is between 1am and 9am
         current_hour = datetime.now().hour
         if 1 <= current_hour < 9:
+            await self.led_module.do_command(off_command)
             return
-            
+
         result = self.spotify_client.current_playback(market="US")
         if result is None:
             return
@@ -182,7 +200,7 @@ class SpotifyViz(Generic, EasyResource):
         dominant_colors = self.get_dominant_colors(blurred_image)
         enhanced_colors = self.enhance_colors(dominant_colors)
         led_commands = self.generate_do_command(enhanced_colors)
-        
+
         await self.led_module.do_command(led_commands)
 
     def _start_visualization(self):
@@ -192,7 +210,7 @@ class SpotifyViz(Generic, EasyResource):
             self._scheduler.add_job(
                 self.visualize,
                 trigger=IntervalTrigger(seconds=int(self._visualization_interval)),
-                id='visualization_job'
+                id="visualization_job",
             )
             self._scheduler.start()
             self.logger.info(
@@ -202,7 +220,7 @@ class SpotifyViz(Generic, EasyResource):
     def _stop_visualization(self):
         """Stop the visualization scheduler."""
         if self._scheduler is not None:
-            self._scheduler.remove_job('visualization_job')
+            self._scheduler.remove_job("visualization_job")
             self._scheduler.shutdown()
             self._scheduler = None
             self.logger.info("Stopped visualization scheduler")
