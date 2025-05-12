@@ -189,6 +189,7 @@ class SpotifyViz(Generic, EasyResource):
 
         result = self.spotify_client.current_playback(market="US")
         if result is None:
+            self.current_album_image_url = ""
             await self.led_module.do_command(off_command)
             return
         album_image_url = result["item"]["album"]["images"][1]["url"]
