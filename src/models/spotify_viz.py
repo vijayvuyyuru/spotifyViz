@@ -2,6 +2,8 @@ from typing import ClassVar, Final, Mapping, Optional, Sequence
 import threading
 import time
 import asyncio
+from apscheduler.schedulers.asyncio import AsyncIOScheduler
+from apscheduler.triggers.interval import IntervalTrigger
 
 from io import BytesIO
 import requests
@@ -38,8 +40,7 @@ class SpotifyViz(Generic, EasyResource):
     current_album_image_url: str = ""
 
     # Default visualization interval in seconds
-    _visualization_thread = None
-    _stop_event = threading.Event()
+    _scheduler = None
     _visualization_interval = 5.0
     _loop = None
 
@@ -177,48 +178,32 @@ class SpotifyViz(Generic, EasyResource):
         image = Image.open(BytesIO(response.content))
         blurred_image = self.blur_image(image)
         dominant_colors = self.get_dominant_colors(blurred_image)
-        led_commands = self.generate_do_command(dominant_colors)
+        enhanced_colors = self.enhance_colors(dominant_colors)
+        led_commands = self.generate_do_command(enhanced_colors)
         
         await self.led_module.do_command(led_commands)
-        
-    async def _visualization_loop_async(self):
-        """Async version of the visualization loop."""
-        while not self._stop_event.is_set():
-            try:
-                self.logger.info("Running visualization loop")
-                await self.visualize()
-                await asyncio.sleep(self._visualization_interval)
-            except Exception as e:
-                self.logger.error(f"Error in visualization loop: {e}")
-        self.logger.info("Stopped visualization loop")
 
-    def _visualization_loop(self):
-        """Background thread that runs the visualization at regular intervals."""
-        asyncio.set_event_loop(self._loop)
-        self._loop.run_until_complete(self._visualization_loop_async())
-
-    def _start_visualization_thread(self):
-        if (
-            self._visualization_thread is None
-            or not self._visualization_thread.is_alive()
-        ):
-            self._stop_event.clear()
-            self._visualization_thread = threading.Thread(
-                target=self._visualization_loop, daemon=True
+    def _start_visualization(self):
+        """Start the visualization scheduler."""
+        if self._scheduler is None:
+            self._scheduler = AsyncIOScheduler()
+            self._scheduler.add_job(
+                self.visualize,
+                trigger=IntervalTrigger(seconds=int(self._visualization_interval)),
+                id='visualization_job'
             )
-            self._visualization_thread.start()
+            self._scheduler.start()
             self.logger.info(
-                f"Started visualization thread with interval {self._visualization_interval}s"
+                f"Started visualization scheduler with interval {int(self._visualization_interval)}s"
             )
 
-    def _stop_visualization_thread(self):
-        """Stop the visualization thread if it's running."""
-        if self._visualization_thread and self._visualization_thread.is_alive():
-            self._stop_event.set()
-            self._visualization_thread.join(timeout=10.0)
-            if self._loop and self._loop.is_running():
-                self._loop.stop()
-            self.logger.info("Stopped visualization thread")
+    def _stop_visualization(self):
+        """Stop the visualization scheduler."""
+        if self._scheduler is not None:
+            self._scheduler.remove_job('visualization_job')
+            self._scheduler.shutdown()
+            self._scheduler = None
+            self.logger.info("Stopped visualization scheduler")
 
     @classmethod
     def new(
@@ -276,21 +261,16 @@ class SpotifyViz(Generic, EasyResource):
     def reconfigure(
         self, config: ComponentConfig, dependencies: Mapping[ResourceName, ResourceBase]
     ):
-        """This method allows you to dynamically update your service when it receives a new `config` object.
-
-        Args:
-            config (ComponentConfig): The new configuration
-            dependencies (Mapping[ResourceName, ResourceBase]): Any dependencies (both implicit and explicit)
-        """
-        # Stop existing visualization thread if running
-        self._stop_visualization_thread()
+        """This method allows you to dynamically update your service when it receives a new `config` object."""
+        self._stop_visualization()
 
         # Initialize event loop if not already done
         if self._loop is None:
             self._loop = asyncio.new_event_loop()
+            asyncio.set_event_loop(self._loop)
 
         # Update visualization interval from config if provided
-        self._visualization_interval = config.attributes["interval"]
+        self._visualization_interval = float(config.attributes["interval"])
         module_name = config.attributes["led_module"]
         self.logger.info(f"Module name: {module_name}")
         self.led_module = dependencies[GenericComponent.get_resource_name(module_name)]
@@ -310,8 +290,8 @@ class SpotifyViz(Generic, EasyResource):
             )
         )
         self.logger.info(f"Successfully authenticated with Spotify")
-        # Start new visualization thread
-        self._start_visualization_thread()
+        # Start new visualization
+        self._start_visualization()
 
         return super().reconfigure(config, dependencies)
 
@@ -322,35 +302,6 @@ class SpotifyViz(Generic, EasyResource):
         timeout: Optional[float] = None,
         **kwargs,
     ) -> Mapping[str, ValueTypes]:
-        """Handle commands to control the visualization thread.
+        """Handle commands to control the visualization."""
 
-        Args:
-            command (Mapping[str, ValueTypes]): The command to execute
-            timeout (Optional[float]): Optional timeout for the command
-            **kwargs: Additional arguments
-
-        Returns:
-            Mapping[str, ValueTypes]: Response containing the status of the command
-
-        Raises:
-            ValueError: If an invalid command is received
-        """
-
-        action = command["visualize"]
-        if not isinstance(action, str):
-            self.logger.error("Visualization action must be a string")
-            raise ValueError("Visualization action must be a string")
-
-        response = {"status": "success"}
-
-        if action.lower() == "start":
-            self._start_visualization_thread()
-            response["message"] = "Visualization thread started"
-        elif action.lower() == "stop":
-            self._stop_visualization_thread()
-            response["message"] = "Visualization thread stopped"
-        else:
-            self.logger.error(f"Invalid visualization action: {action}")
-            raise ValueError(f"Invalid visualization action: {action}")
-
-        return response
+        return {"error": "Not implemented"}
