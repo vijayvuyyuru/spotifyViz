@@ -165,9 +165,7 @@ class SpotifyViz(Generic, EasyResource):
     
 
     async def visualize(self):
-        """Method to be called periodically for visualization.
-        Override this method in your implementation.
-        """
+        self.logger.info("Visualizing")
         result = self.spotify_client.current_playback(market="US")
         if result is None:
             return
@@ -188,6 +186,7 @@ class SpotifyViz(Generic, EasyResource):
         asyncio.set_event_loop(self._loop)
         while not self._stop_event.is_set():
             try:
+                self.logger.info("Running visualization loop")
                 self._loop.run_until_complete(self.visualize())
             except Exception as e:
                 self.logger.error(f"Error in visualization loop: {e}")
