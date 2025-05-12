@@ -188,9 +188,9 @@ class SpotifyViz(Generic, EasyResource):
             try:
                 self.logger.info("Running visualization loop")
                 self._loop.run_until_complete(self.visualize())
+                self._loop.run_until_complete(asyncio.sleep(self._visualization_interval))
             except Exception as e:
                 self.logger.error(f"Error in visualization loop: {e}")
-            time.sleep(self._visualization_interval)
 
     def _start_visualization_thread(self):
         """Start the visualization thread if it's not already running."""
