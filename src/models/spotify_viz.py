@@ -1,6 +1,4 @@
-from typing import ClassVar, Final, Mapping, Optional, Sequence
-import threading
-import time
+from typing import ClassVar, Mapping, Optional, Sequence
 import asyncio
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.triggers.interval import IntervalTrigger
@@ -25,6 +23,7 @@ from viam.services.generic import *
 from viam.components.generic import Generic as GenericComponent
 from viam.utils import ValueTypes
 import os
+from datetime import datetime
 
 
 class SpotifyViz(Generic, EasyResource):
@@ -39,7 +38,6 @@ class SpotifyViz(Generic, EasyResource):
     spotify_client: spotipy.Spotify = None
     current_album_image_url: str = ""
 
-    # Default visualization interval in seconds
     _scheduler = None
     _visualization_interval = 5.0
     _loop = None
@@ -144,7 +142,7 @@ class SpotifyViz(Generic, EasyResource):
                 if i == 0:
                     animation_type = "pulse"
                 elif i == 1:
-                    animation_type = random.choice(["pulse", "comet"])
+                    animation_type = random.choice(["pulse", "pulse", "comet"])
                 else:
                     animation_type = "pulse"
             
@@ -166,7 +164,11 @@ class SpotifyViz(Generic, EasyResource):
     
 
     async def visualize(self):
-        self.logger.info("Visualizing")
+        # Check if current time is between 1am and 9am
+        current_hour = datetime.now().hour
+        if 1 <= current_hour < 9:
+            return
+            
         result = self.spotify_client.current_playback(market="US")
         if result is None:
             return
