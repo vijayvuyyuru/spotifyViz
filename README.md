@@ -1,6 +1,6 @@
 # Module spotify-viz 
 
-Provide a description of the purpose of the module and any relevant information.
+This module fetches the current image from the spotify account and updates an led box based on that.
 
 ## Model vijayapt:spotify-viz:spotify-viz
 
@@ -11,8 +11,12 @@ The following attribute template can be used to configure this model:
 
 ```json
 {
-"attribute_1": <float>,
-"attribute_2": <string>
+"interval": <float>,
+"cache_path": <string>,
+"led_module": <string>,
+"client_id": <string>,
+"client_secret": <string>,
+"redirect_uri": <string>
 }
 ```
 
@@ -31,20 +35,5 @@ The following attributes are available for this model:
 {
   "attribute_1": 1.0,
   "attribute_2": "foo"
-}
-```
-
-### DoCommand
-
-If your model implements DoCommand, provide an example payload of each command that is supported and the arguments that can be used. If your model does not implement DoCommand, remove this section.
-
-#### Example DoCommand
-
-```json
-{
-  "command_name": {
-    "arg1": "foo",
-    "arg2": 1
-  }
 }
 ```
