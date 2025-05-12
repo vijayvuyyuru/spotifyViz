@@ -224,6 +224,7 @@ class SpotifyViz(Generic, EasyResource):
             self._scheduler.remove_job("visualization_job")
             self._scheduler.shutdown()
             self._scheduler = None
+            self.current_album_image_url = ""
             self.logger.info("Stopped visualization scheduler")
 
     @classmethod
