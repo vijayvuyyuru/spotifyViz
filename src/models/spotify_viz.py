@@ -279,7 +279,9 @@ class SpotifyViz(Generic, EasyResource):
 
         # Update visualization interval from config if provided
         self._visualization_interval = config.attributes["interval"]
-        self.led_module = dependencies[config.attributes["led_module"]]
+        module_name = config.attributes["led_module"]
+        self.logger.info(f"Module name: {module_name}")
+        self.led_module = dependencies[GenericComponent.get_resource_name(module_name)]
         self.cache_path = config.attributes["cache_path"]
         self.logger.info(f"Attempting to authenticate with Spotify")
         self.spotify_client = spotipy.Spotify(
