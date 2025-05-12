@@ -324,5 +324,11 @@ class SpotifyViz(Generic, EasyResource):
         **kwargs,
     ) -> Mapping[str, ValueTypes]:
         """Handle commands to control the visualization."""
-
+        if command["command"] == "off":
+            self._stop_visualization()
+            return {"status": "success"}
+        if command["command"] == "on":
+            self._stop_visualization()
+            self._start_visualization()
+            return {"status": "success"}
         return {"error": "Not implemented"}
