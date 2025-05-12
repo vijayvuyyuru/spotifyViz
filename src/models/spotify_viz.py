@@ -181,19 +181,23 @@ class SpotifyViz(Generic, EasyResource):
         
         await self.led_module.do_command(led_commands)
         
-    def _visualization_loop(self):
-        """Background thread that runs the visualization at regular intervals."""
-        asyncio.set_event_loop(self._loop)
+    async def _visualization_loop_async(self):
+        """Async version of the visualization loop."""
         while not self._stop_event.is_set():
             try:
                 self.logger.info("Running visualization loop")
-                self._loop.run_until_complete(self.visualize())
-                self._loop.run_until_complete(asyncio.sleep(self._visualization_interval))
+                await self.visualize()
+                await asyncio.sleep(self._visualization_interval)
             except Exception as e:
                 self.logger.error(f"Error in visualization loop: {e}")
+        self.logger.info("Stopped visualization loop")
+
+    def _visualization_loop(self):
+        """Background thread that runs the visualization at regular intervals."""
+        asyncio.set_event_loop(self._loop)
+        self._loop.run_until_complete(self._visualization_loop_async())
 
     def _start_visualization_thread(self):
-        """Start the visualization thread if it's not already running."""
         if (
             self._visualization_thread is None
             or not self._visualization_thread.is_alive()
