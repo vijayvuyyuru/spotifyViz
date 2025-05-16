@@ -334,3 +334,8 @@ class SpotifyViz(Generic, EasyResource):
             self._start_visualization()
             return {"status": "success"}
         return {"error": "Not implemented"}
+
+    async def close(self):
+        self._stop_visualization()
+        self._loop.close()
+        self._loop = None
