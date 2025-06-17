@@ -27,6 +27,24 @@ from datetime import datetime
 
 off_command = {
     "0": {
+        "set_animation": "solid",
+        "color": "black",
+        "speed": 1.0,
+    },
+    "1": {
+        "set_animation": "solid",
+        "color": "black",
+        "speed": 1.0,
+    },
+    "2": {
+        "set_animation": "solid",
+        "color": "black",
+        "speed": 1.0,
+    },
+}
+
+rainbow_comet_command = {
+    "0": {
         "set_animation": "rainbow_comet",
         "color": "black",
         "speed": 0.001,
@@ -189,9 +207,9 @@ class SpotifyViz(Generic, EasyResource):
 
         result = self.spotify_client.current_playback(market="US")
         if result is None:
-            if self.current_album_image_url != "rainbow":
-                await self.led_module.do_command(off_command)
-            self.current_album_image_url = "rainbow"
+            if self.current_album_image_url != "rainbow_comet":
+                await self.led_module.do_command(rainbow_comet_command)
+                self.current_album_image_url = "rainbow_comet"
             return
         album_image_url = result["item"]["album"]["images"][1]["url"]
         if album_image_url == self.current_album_image_url:
