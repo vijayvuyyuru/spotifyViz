@@ -125,7 +125,7 @@ class SpotifyViz(Generic, EasyResource):
         palette_size=32,
         num_colors=3,
         min_distance=0.2,
-        min_brightness=30,
+        min_value=0.15,
     ):
         # Resize image to speed up processing
         img = pil_img.copy()
@@ -142,10 +142,10 @@ class SpotifyViz(Generic, EasyResource):
         for count, palette_index in color_counts:
             color = palette[palette_index * 3 : palette_index * 3 + 3]
 
-            # Skip colors that are too dark (close to black)
-            if (
-                sum(color) < min_brightness * 3
-            ):  # Check if average RGB value is below threshold
+            # Skip colors that are too dark: convert to HSV and ignore if V < 15%
+            r, g, b = (c / 255.0 for c in color)
+            _, _, v = colorsys.rgb_to_hsv(r, g, b)
+            if v < min_value:
                 continue
 
             # Check if this color is sufficiently different from already selected colors
