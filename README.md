@@ -4,6 +4,8 @@ This module hosts LED visualizer services for a Viam-managed LED box. Each model
 
 Currently provided models:
 - **spotify-viz** — drives LEDs from Spotify album art colors (supports multi-account stickiness)
+- **default-viz** — always-active default LED animation (rainbow comet fallback)
+- **viz-manager** — priority-based orchestrator that polls visualizers, rotates same-tier programs, and enforces quiet hours
 - **weather-viz** — (coming soon) weather-based LED visualizer
 
 ## Model vijayapt:spotify-viz:spotify-viz
@@ -86,8 +88,9 @@ The module accepts the following commands via `do_command`:
 
 | Command | Description |
 |---------|-------------|
-| `{"command": "off"}` | Stops the visualization scheduler and turns off LEDs. Resets account stickiness. |
+| `{"command": "off"}` | Stops the visualization scheduler. Resets account stickiness. |
 | `{"command": "on"}`  | Restarts the visualization scheduler. Resets account stickiness. |
+| `{"command": "status"}` | Returns `{"active": true/false, "description": "Playing: Song by Artist"}`. Works even when scheduler is stopped. |
 
 ### Multi-Account Behavior
 
@@ -95,8 +98,90 @@ When configured with multiple accounts (`cache_paths`):
 1. The system scans accounts in config order for one that is actively playing.
 2. The first playing account becomes "sticky" — it drives the LEDs until it pauses or stops.
 3. When the sticky account pauses/stops, the system rescans all accounts.
-4. If no account is playing, a rainbow comet animation is displayed as a fallback.
-5. Quiet hours (1am–9am) override all playback and turn LEDs off.
+4. If no account is playing, spotify-viz does nothing and reports `{"active": false}` — the viz-manager handles fallback.
+
+## Model vijayapt:spotify-viz:default-viz
+
+An always-active default LED animation visualizer. Used as the lowest-priority fallback by the viz-manager.
+
+### Configuration
+
+```json
+{
+  "led_module": <string>
+}
+```
+
+| Name | Type | Inclusion | Description |
+|------|------|-----------|-------------|
+| `led_module` | string | Required | Name of the dependent LED generic component |
+
+### Commands
+
+| Command | Description |
+|---------|-------------|
+| `{"command": "on"}` | Sends rainbow comet animation to the LED module |
+| `{"command": "off"}` | Turns off the LED module |
+| `{"command": "status"}` | Always returns `{"active": true, "description": "Default animation"}` |
+
+## Model vijayapt:spotify-viz:viz-manager
+
+A priority-based visualizer orchestrator. Polls visualizer services for status, activates the highest-priority active program, rotates between same-priority programs, and enforces quiet hours.
+
+### Configuration
+
+```json
+{
+  "interval": <float>,
+  "rotation_interval": <float>,
+  "led_module": <string>,
+  "quiet_hours_start": <int>,
+  "quiet_hours_end": <int>,
+  "programs": [
+    {"name": <string>, "priority": <int>},
+    ...
+  ]
+}
+```
+
+| Name | Type | Inclusion | Description |
+|------|------|-----------|-------------|
+| `interval` | float | Optional (default: 10.0) | How often the manager polls visualizers for status (seconds) |
+| `rotation_interval` | float | Optional (default: 1800) | How long a same-tier program stays active before rotating (seconds) |
+| `led_module` | string | Required | Name of the dependent LED generic component |
+| `quiet_hours_start` | int | Optional (default: 1) | Hour (0-23) when quiet hours begin |
+| `quiet_hours_end` | int | Optional (default: 9) | Hour (0-23) when quiet hours end |
+| `programs` | list | Required | List of `{"name": string, "priority": int}` entries |
+
+### Priority Model
+
+- Higher `priority` number = checked first (e.g., spotify-viz at priority 10 preempts default-viz at priority 0)
+- Within the same priority tier, programs rotate every `rotation_interval` seconds
+- When a higher-priority program becomes active, it immediately preempts the current program
+
+### Commands
+
+| Command | Description |
+|---------|-------------|
+| `{"command": "on"}` | Starts the manager's polling loop |
+| `{"command": "off"}` | Stops polling and turns off the current program |
+| `{"command": "status"}` | Returns `{"active_program": string, "description": string, "quiet_hours": bool}` |
+
+### Example Configuration
+
+```json
+{
+  "interval": 10.0,
+  "rotation_interval": 1800,
+  "led_module": "led-box",
+  "quiet_hours_start": 1,
+  "quiet_hours_end": 9,
+  "programs": [
+    {"name": "spotify-viz-1", "priority": 10},
+    {"name": "default-rainbow-1", "priority": 0}
+  ]
+}
+```
 
 ## Model vijayapt:spotify-viz:weather-viz
 

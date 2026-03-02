@@ -22,48 +22,11 @@ from viam.resource.types import Model, ModelFamily
 from viam.services.generic import *
 from viam.components.generic import Generic as GenericComponent
 from viam.utils import ValueTypes
-import os
-from datetime import datetime
 
-off_command = {
-    "0": {
-        "set_animation": "solid",
-        "color": "black",
-        "speed": 1.0,
-    },
-    "1": {
-        "set_animation": "solid",
-        "color": "black",
-        "speed": 1.0,
-    },
-    "2": {
-        "set_animation": "solid",
-        "color": "black",
-        "speed": 1.0,
-    },
-}
-
-rainbow_comet_command = {
-    "0": {
-        "set_animation": "rainbow_comet",
-        "color": "black",
-        "speed": 0.001,
-        "tail_length": 144,
-        "spacing": 5,
-    },
-    "1": {
-        "set_animation": "rainbow_comet",
-        "color": "black",
-        "speed": 0.001,
-        "tail_length": 144,
-    },
-    "2": {
-        "set_animation": "rainbow",
-        "color": "black",
-        "speed": 0.01,
-        "period": 5,
-    },
-}
+try:
+    from models.led_commands import off_command
+except ModuleNotFoundError:
+    from .led_commands import off_command
 
 
 class SpotifyViz(Generic, EasyResource):
@@ -200,12 +163,6 @@ class SpotifyViz(Generic, EasyResource):
         return led_commands
 
     async def visualize(self):
-        # Check if current time is between 1am and 9am
-        current_hour = datetime.now().hour
-        if 1 <= current_hour < 9:
-            await self.led_module.do_command(off_command)
-            return
-
         playback = None
 
         # If we have a sticky client, check it first
@@ -234,11 +191,8 @@ class SpotifyViz(Generic, EasyResource):
                 except Exception as e:
                     self.logger.warning(f"Error polling client {i}: {e}")
 
-        # No one is playing — show rainbow comet fallback
+        # No one is playing — do nothing; the manager will handle fallback
         if playback is None:
-            if self.current_album_image_url != "rainbow_comet":
-                await self.led_module.do_command(rainbow_comet_command)
-                self.current_album_image_url = "rainbow_comet"
             return
 
         # Extract album art and drive LEDs
@@ -391,16 +345,37 @@ class SpotifyViz(Generic, EasyResource):
         **kwargs,
     ) -> Mapping[str, ValueTypes]:
         """Handle commands to control the visualization."""
-        if command["command"] == "off":
+        cmd = command.get("command")
+        if cmd == "off":
             self._stop_visualization()
             self.active_client_index = None
             return {"status": "success"}
-        if command["command"] == "on":
+        if cmd == "on":
             self._stop_visualization()
             self.active_client_index = None
             self._start_visualization()
             return {"status": "success"}
-        return {"error": "Not implemented"}
+        if cmd == "status":
+            return self._get_status()
+        return {"error": "Unknown command"}
+
+    def _get_status(self) -> Mapping[str, ValueTypes]:
+        """Check if any Spotify account is currently playing.
+        Works even when the scheduler is stopped — clients stay authenticated."""
+        for client in self.spotify_clients:
+            try:
+                result = client.current_playback(market="US")
+                if result and result.get("is_playing", False):
+                    item = result.get("item", {})
+                    track = item.get("name", "Unknown")
+                    artists = ", ".join(a["name"] for a in item.get("artists", []))
+                    return {
+                        "active": True,
+                        "description": f"Playing: {track} by {artists}",
+                    }
+            except Exception as e:
+                self.logger.warning(f"Error checking playback status: {e}")
+        return {"active": False, "description": "No playback"}
 
     async def close(self):
         self._stop_visualization()
