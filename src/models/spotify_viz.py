@@ -74,8 +74,9 @@ class SpotifyViz(Generic, EasyResource):
     )
 
     led_module: GenericComponent = None
-    cache_path: str = ""
-    spotify_client: spotipy.Spotify = None
+    cache_paths: list = []
+    spotify_clients: list = []
+    active_client_index: int | None = None
     current_album_image_url: str = ""
 
     _scheduler = None
@@ -205,13 +206,43 @@ class SpotifyViz(Generic, EasyResource):
             await self.led_module.do_command(off_command)
             return
 
-        result = self.spotify_client.current_playback(market="US")
-        if result is None:
+        playback = None
+
+        # If we have a sticky client, check it first
+        if self.active_client_index is not None:
+            try:
+                result = self.spotify_clients[self.active_client_index].current_playback(market="US")
+                if result and result.get("is_playing", False):
+                    playback = result
+                else:
+                    self.logger.info(f"Sticky client {self.active_client_index} no longer playing, releasing")
+                    self.active_client_index = None
+            except Exception as e:
+                self.logger.warning(f"Error polling sticky client {self.active_client_index}: {e}")
+                self.active_client_index = None
+
+        # No sticky client — scan all clients for one that's playing
+        if self.active_client_index is None:
+            for i, client in enumerate(self.spotify_clients):
+                try:
+                    result = client.current_playback(market="US")
+                    if result and result.get("is_playing", False):
+                        self.active_client_index = i
+                        self.logger.info(f"Client {i} is now the active (sticky) client")
+                        playback = result
+                        break
+                except Exception as e:
+                    self.logger.warning(f"Error polling client {i}: {e}")
+
+        # No one is playing — show rainbow comet fallback
+        if playback is None:
             if self.current_album_image_url != "rainbow_comet":
                 await self.led_module.do_command(rainbow_comet_command)
                 self.current_album_image_url = "rainbow_comet"
             return
-        album_image_url = result["item"]["album"]["images"][1]["url"]
+
+        # Extract album art and drive LEDs
+        album_image_url = playback["item"]["album"]["images"][1]["url"]
         if album_image_url == self.current_album_image_url:
             return
         self.current_album_image_url = album_image_url
@@ -283,13 +314,18 @@ class SpotifyViz(Generic, EasyResource):
                 raise ValueError("interval must be a float")
         else:
             raise ValueError("interval must be provided")
-        if "cache_path" in config.attributes:
-            try:
-                os.path.exists(config.attributes["cache_path"])
-            except (ValueError, TypeError):
-                raise ValueError("cache_path must be a valid path")
+        if "cache_paths" in config.attributes:
+            paths = list(config.attributes["cache_paths"])
+            if len(paths) == 0:
+                raise ValueError("cache_paths must contain at least one path")
+            for p in paths:
+                if not isinstance(p, str) or not p.strip():
+                    raise ValueError("each entry in cache_paths must be a non-empty string")
+        elif "cache_path" in config.attributes:
+            if not isinstance(config.attributes["cache_path"], str) or not config.attributes["cache_path"].strip():
+                raise ValueError("cache_path must be a non-empty string")
         else:
-            raise ValueError("cache_path must be provided")
+            raise ValueError("cache_path or cache_paths must be provided")
         if "led_module" not in config.attributes:
             raise ValueError("led_module must be provided")
         if "client_id" not in config.attributes:
@@ -316,22 +352,32 @@ class SpotifyViz(Generic, EasyResource):
         module_name = config.attributes["led_module"]
         self.logger.info(f"Module name: {module_name}")
         self.led_module = dependencies[GenericComponent.get_resource_name(module_name)]
-        self.cache_path = config.attributes["cache_path"]
-        self.logger.info(f"Attempting to authenticate with Spotify")
-        self.spotify_client = spotipy.Spotify(
-            auth_manager=SpotifyOAuth(
-                scope=[
-                    "user-read-currently-playing",
-                    "user-read-playback-state",
-                    "user-read-private",
-                ],
-                client_id=config.attributes["client_id"],
-                client_secret=config.attributes["client_secret"],
-                redirect_uri=config.attributes["redirect_uri"],
-                cache_path=self.cache_path,
+        if "cache_paths" in config.attributes:
+            self.cache_paths = list(config.attributes["cache_paths"])
+        else:
+            self.cache_paths = [config.attributes["cache_path"]]
+
+        self.spotify_clients = []
+        self.active_client_index = None
+        self.current_album_image_url = ""
+
+        self.logger.info(f"Attempting to authenticate with Spotify ({len(self.cache_paths)} account(s))")
+        for path in self.cache_paths:
+            client = spotipy.Spotify(
+                auth_manager=SpotifyOAuth(
+                    scope=[
+                        "user-read-currently-playing",
+                        "user-read-playback-state",
+                        "user-read-private",
+                    ],
+                    client_id=config.attributes["client_id"],
+                    client_secret=config.attributes["client_secret"],
+                    redirect_uri=config.attributes["redirect_uri"],
+                    cache_path=path,
+                )
             )
-        )
-        self.logger.info(f"Successfully authenticated with Spotify")
+            self.spotify_clients.append(client)
+        self.logger.info(f"Successfully authenticated {len(self.spotify_clients)} Spotify client(s)")
         # Start new visualization
         self._start_visualization()
 
@@ -347,14 +393,18 @@ class SpotifyViz(Generic, EasyResource):
         """Handle commands to control the visualization."""
         if command["command"] == "off":
             self._stop_visualization()
+            self.active_client_index = None
             return {"status": "success"}
         if command["command"] == "on":
             self._stop_visualization()
+            self.active_client_index = None
             self._start_visualization()
             return {"status": "success"}
         return {"error": "Not implemented"}
 
     async def close(self):
         self._stop_visualization()
+        self.active_client_index = None
+        self.spotify_clients = []
         self._loop.close()
         self._loop = None
