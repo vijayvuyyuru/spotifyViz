@@ -171,3 +171,4 @@ led_commands_*.json
 pixel_mapping_*.png
 rings_*.png
 *.tar.gz
+.cache*
