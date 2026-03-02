@@ -1,7 +1,7 @@
 {
   "$schema": "https://dl.viam.dev/module.schema.json",
   "module_id": "vijayapt:spotify-viz",
-  "visibility": "private",
+  "visibility": "public",
   "url": "https://github.com/vijayvuyyuru/spotifyViz",
   "description": "Modular generic service: spotify-viz",
   "models": [
@@ -10,6 +10,24 @@
       "model": "vijayapt:spotify-viz:spotify-viz",
       "short_description": "A generic service that gets spotify album art and sets colors.",
       "markdown_link": "README.md#model-vijayaptspotify-vizspotify-viz"
+    },
+    {
+      "api": "rdk:service:generic",
+      "model": "vijayapt:spotify-viz:weather-viz",
+      "short_description": "A weather-based LED visualizer.",
+      "markdown_link": "README.md#model-vijayaptspotify-vizweather-viz"
+    },
+    {
+      "api": "rdk:service:generic",
+      "model": "vijayapt:spotify-viz:default-viz",
+      "short_description": "Default LED animation visualizer (rainbow comet).",
+      "markdown_link": "README.md#model-vijayaptspotify-vizdefault-viz"
+    },
+    {
+      "api": "rdk:service:generic",
+      "model": "vijayapt:spotify-viz:viz-manager",
+      "short_description": "Priority-based visualizer orchestrator with rotation and quiet hours.",
+      "markdown_link": "README.md#model-vijayaptspotify-vizviz-manager"
     }
   ],
   "applications": null,

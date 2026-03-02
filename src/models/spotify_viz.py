@@ -1,4 +1,4 @@
-from typing import ClassVar, Mapping, Optional, Sequence
+from typing import ClassVar, Mapping, Optional, Sequence, Tuple
 import asyncio
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.triggers.interval import IntervalTrigger
@@ -22,48 +22,11 @@ from viam.resource.types import Model, ModelFamily
 from viam.services.generic import *
 from viam.components.generic import Generic as GenericComponent
 from viam.utils import ValueTypes
-import os
-from datetime import datetime
 
-off_command = {
-    "0": {
-        "set_animation": "solid",
-        "color": "black",
-        "speed": 1.0,
-    },
-    "1": {
-        "set_animation": "solid",
-        "color": "black",
-        "speed": 1.0,
-    },
-    "2": {
-        "set_animation": "solid",
-        "color": "black",
-        "speed": 1.0,
-    },
-}
-
-rainbow_comet_command = {
-    "0": {
-        "set_animation": "rainbow_comet",
-        "color": "black",
-        "speed": 0.001,
-        "tail_length": 144,
-        "spacing": 5,
-    },
-    "1": {
-        "set_animation": "rainbow_comet",
-        "color": "black",
-        "speed": 0.001,
-        "tail_length": 144,
-    },
-    "2": {
-        "set_animation": "rainbow",
-        "color": "black",
-        "speed": 0.01,
-        "period": 5,
-    },
-}
+try:
+    from models.led_commands import off_command, find_dependency
+except ModuleNotFoundError:
+    from .led_commands import off_command, find_dependency
 
 
 class SpotifyViz(Generic, EasyResource):
@@ -200,12 +163,6 @@ class SpotifyViz(Generic, EasyResource):
         return led_commands
 
     async def visualize(self):
-        # Check if current time is between 1am and 9am
-        current_hour = datetime.now().hour
-        if 1 <= current_hour < 9:
-            await self.led_module.do_command(off_command)
-            return
-
         playback = None
 
         # If we have a sticky client, check it first
@@ -234,11 +191,8 @@ class SpotifyViz(Generic, EasyResource):
                 except Exception as e:
                     self.logger.warning(f"Error polling client {i}: {e}")
 
-        # No one is playing — show rainbow comet fallback
+        # No one is playing — do nothing; the manager will handle fallback
         if playback is None:
-            if self.current_album_image_url != "rainbow_comet":
-                await self.led_module.do_command(rainbow_comet_command)
-                self.current_album_image_url = "rainbow_comet"
             return
 
         # Extract album art and drive LEDs
@@ -282,20 +236,48 @@ class SpotifyViz(Generic, EasyResource):
     def new(
         cls, config: ComponentConfig, dependencies: Mapping[ResourceName, ResourceBase]
     ) -> Self:
-        """This method creates a new instance of this Generic service.
-        The default implementation sets the name from the `config` parameter and then calls `reconfigure`.
+        resource = super().new(config, dependencies)
 
-        Args:
-            config (ComponentConfig): The configuration for this resource
-            dependencies (Mapping[ResourceName, ResourceBase]): The dependencies (both implicit and explicit)
+        resource._loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(resource._loop)
 
-        Returns:
-            Self: The resource
-        """
-        return super().new(config, dependencies)
+        resource._visualization_interval = float(config.attributes["interval"])
+        module_name = config.attributes["led_module"]
+        resource.logger.info(f"Module name: {module_name}")
+        resource.led_module = find_dependency(dependencies, module_name, resource.logger)
+
+        if "cache_paths" in config.attributes:
+            resource.cache_paths = list(config.attributes["cache_paths"])
+        else:
+            resource.cache_paths = [config.attributes["cache_path"]]
+
+        resource.spotify_clients = []
+        resource.active_client_index = None
+        resource.current_album_image_url = ""
+
+        resource.logger.info(f"Attempting to authenticate with Spotify ({len(resource.cache_paths)} account(s))")
+        for path in resource.cache_paths:
+            client = spotipy.Spotify(
+                auth_manager=SpotifyOAuth(
+                    scope=[
+                        "user-read-currently-playing",
+                        "user-read-playback-state",
+                        "user-read-private",
+                    ],
+                    client_id=config.attributes["client_id"],
+                    client_secret=config.attributes["client_secret"],
+                    redirect_uri=config.attributes["redirect_uri"],
+                    cache_path=path,
+                )
+            )
+            resource.spotify_clients.append(client)
+        resource.logger.info(f"Successfully authenticated {len(resource.spotify_clients)} Spotify client(s)")
+
+        resource._start_visualization()
+        return resource
 
     @classmethod
-    def validate_config(cls, config: ComponentConfig) -> Sequence[str]:
+    def validate_config(cls, config: ComponentConfig) -> Tuple[Sequence[str], Sequence[str]]:
         """This method allows you to validate the configuration object received from the machine,
         as well as to return any implicit dependencies based on that `config`.
 
@@ -303,7 +285,7 @@ class SpotifyViz(Generic, EasyResource):
             config (ComponentConfig): The configuration for this resource
 
         Returns:
-            Sequence[str]: A list of implicit dependencies
+            Tuple[Sequence[str], Sequence[str]]: A tuple of implicit and explicit dependencies
         """
         if "interval" in config.attributes:
             try:
@@ -334,54 +316,7 @@ class SpotifyViz(Generic, EasyResource):
             raise ValueError("client_secret must be provided")
         if "redirect_uri" not in config.attributes:
             raise ValueError("redirect_uri must be provided")
-        return [config.attributes["led_module"]]
-
-    def reconfigure(
-        self, config: ComponentConfig, dependencies: Mapping[ResourceName, ResourceBase]
-    ):
-        """This method allows you to dynamically update your service when it receives a new `config` object."""
-        self._stop_visualization()
-
-        # Initialize event loop if not already done
-        if self._loop is None:
-            self._loop = asyncio.new_event_loop()
-            asyncio.set_event_loop(self._loop)
-
-        # Update visualization interval from config if provided
-        self._visualization_interval = float(config.attributes["interval"])
-        module_name = config.attributes["led_module"]
-        self.logger.info(f"Module name: {module_name}")
-        self.led_module = dependencies[GenericComponent.get_resource_name(module_name)]
-        if "cache_paths" in config.attributes:
-            self.cache_paths = list(config.attributes["cache_paths"])
-        else:
-            self.cache_paths = [config.attributes["cache_path"]]
-
-        self.spotify_clients = []
-        self.active_client_index = None
-        self.current_album_image_url = ""
-
-        self.logger.info(f"Attempting to authenticate with Spotify ({len(self.cache_paths)} account(s))")
-        for path in self.cache_paths:
-            client = spotipy.Spotify(
-                auth_manager=SpotifyOAuth(
-                    scope=[
-                        "user-read-currently-playing",
-                        "user-read-playback-state",
-                        "user-read-private",
-                    ],
-                    client_id=config.attributes["client_id"],
-                    client_secret=config.attributes["client_secret"],
-                    redirect_uri=config.attributes["redirect_uri"],
-                    cache_path=path,
-                )
-            )
-            self.spotify_clients.append(client)
-        self.logger.info(f"Successfully authenticated {len(self.spotify_clients)} Spotify client(s)")
-        # Start new visualization
-        self._start_visualization()
-
-        return super().reconfigure(config, dependencies)
+        return ([config.attributes["led_module"]], [])
 
     async def do_command(
         self,
@@ -391,20 +326,42 @@ class SpotifyViz(Generic, EasyResource):
         **kwargs,
     ) -> Mapping[str, ValueTypes]:
         """Handle commands to control the visualization."""
-        if command["command"] == "off":
+        cmd = command.get("command")
+        if cmd == "off":
             self._stop_visualization()
             self.active_client_index = None
             return {"status": "success"}
-        if command["command"] == "on":
+        if cmd == "on":
             self._stop_visualization()
             self.active_client_index = None
             self._start_visualization()
             return {"status": "success"}
-        return {"error": "Not implemented"}
+        if cmd == "status":
+            return self._get_status()
+        return {"error": "Unknown command"}
+
+    def _get_status(self) -> Mapping[str, ValueTypes]:
+        """Check if any Spotify account is currently playing.
+        Works even when the scheduler is stopped — clients stay authenticated."""
+        for client in self.spotify_clients:
+            try:
+                result = client.current_playback(market="US")
+                if result and result.get("is_playing", False):
+                    item = result.get("item", {})
+                    track = item.get("name", "Unknown")
+                    artists = ", ".join(a["name"] for a in item.get("artists", []))
+                    return {
+                        "active": True,
+                        "description": f"Playing: {track} by {artists}",
+                    }
+            except Exception as e:
+                self.logger.warning(f"Error checking playback status: {e}")
+        return {"active": False, "description": "No playback"}
 
     async def close(self):
         self._stop_visualization()
         self.active_client_index = None
         self.spotify_clients = []
-        self._loop.close()
-        self._loop = None
+        if self._loop:
+            self._loop.close()
+            self._loop = None
