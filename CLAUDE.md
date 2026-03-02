@@ -4,7 +4,11 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project Overview
 
-A Viam modular generic service (`vijayapt:spotify-viz:spotify-viz`) that fetches the currently playing Spotify album art, extracts dominant colors, and drives LED animations on a physical LED box via a dependent Viam generic component.
+A Viam module (`vijayapt:spotify-viz`) that hosts multiple LED visualizer services. Each model is a `Generic` + `EasyResource` subclass auto-discovered by `Module.run_from_registry()`.
+
+**Models provided:**
+- `vijayapt:spotify-viz:spotify-viz` — drives LEDs from Spotify album art colors
+- `vijayapt:spotify-viz:weather-viz` — (stubbed) weather-based LED visualizer
 
 ## Build & Run Commands
 
@@ -23,9 +27,12 @@ Deployment is automated via GitHub Actions on semver tags (`.github/workflows/de
 
 ## Architecture
 
-**Entry point**: `src/main.py` — registers the module with `Module.run_from_registry()`.
+**Entry point**: `src/main.py` — imports all model classes and registers the module with `Module.run_from_registry()`. Adding a new model requires: create the class, import it in `main.py`, add it to `meta.json`.
 
-**Core model**: `src/models/spotify_viz.py` — `SpotifyViz` class implements `Generic` + `EasyResource`.
+**Models** (each in `src/models/`):
+
+### spotify-viz (`src/models/spotify_viz.py`)
+`SpotifyViz` class implements `Generic` + `EasyResource`.
 
 Key lifecycle:
 - `validate_config` — enforces required attributes: `interval`, `cache_path` or `cache_paths`, `led_module`, `client_id`, `client_secret`, `redirect_uri`. Returns `led_module` as an implicit dependency.
@@ -35,6 +42,9 @@ Key lifecycle:
 - `close` — stops the scheduler and event loop.
 
 **LED command protocol**: Commands are dicts keyed by ring index (`"0"`, `"1"`, `"2"`), each containing animation type, color, speed, and optional parameters (tail_length, period). The LED module (external dependency) interprets these.
+
+### weather-viz (`src/models/weather_viz.py`)
+`WeatherViz` — stubbed `Generic` + `EasyResource`. Lifecycle methods are present but contain no real logic yet. `do_command` returns `{"error": "Not implemented"}`.
 
 **test.py** (gitignored) — standalone script for local experimentation. Connects directly to a Viam machine, extracts concentric ring data from album art (3 rings × 144 sectors), generates per-pixel LED commands with configurable offsets, and saves visualizations to `ring_visualizations/`.
 

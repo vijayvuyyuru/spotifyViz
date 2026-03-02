@@ -10,6 +10,12 @@
       "model": "vijayapt:spotify-viz:spotify-viz",
       "short_description": "A generic service that gets spotify album art and sets colors.",
       "markdown_link": "README.md#model-vijayaptspotify-vizspotify-viz"
+    },
+    {
+      "api": "rdk:service:generic",
+      "model": "vijayapt:spotify-viz:weather-viz",
+      "short_description": "A weather-based LED visualizer.",
+      "markdown_link": "README.md#model-vijayaptspotify-vizweather-viz"
     }
   ],
   "applications": null,

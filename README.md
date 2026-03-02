@@ -1,6 +1,10 @@
 # Module spotify-viz
 
-This module fetches the current image from a Spotify account and updates an LED box based on the album art's dominant colors. It supports multiple Spotify accounts with stickiness — the first account that is actively playing "sticks" until it pauses or stops, then the system checks the other account(s).
+This module hosts LED visualizer services for a Viam-managed LED box. Each model drives animations from a different data source.
+
+Currently provided models:
+- **spotify-viz** — drives LEDs from Spotify album art colors (supports multi-account stickiness)
+- **weather-viz** — (coming soon) weather-based LED visualizer
 
 ## Model vijayapt:spotify-viz:spotify-viz
 
@@ -93,3 +97,19 @@ When configured with multiple accounts (`cache_paths`):
 3. When the sticky account pauses/stops, the system rescans all accounts.
 4. If no account is playing, a rainbow comet animation is displayed as a fallback.
 5. Quiet hours (1am–9am) override all playback and turn LEDs off.
+
+## Model vijayapt:spotify-viz:weather-viz
+
+A weather-based LED visualizer. This model is currently a stub — lifecycle methods are wired up but no real logic is implemented yet.
+
+### Configuration
+
+No required attributes yet. The model accepts an empty config:
+
+```json
+{}
+```
+
+### Commands
+
+`do_command` is not yet implemented and returns `{"error": "Not implemented"}`.
