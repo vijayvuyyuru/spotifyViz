@@ -1,4 +1,4 @@
-from typing import ClassVar, Mapping, Optional, Sequence
+from typing import ClassVar, Mapping, Optional, Sequence, Tuple
 
 from typing_extensions import Self
 from viam.proto.app.robot import ComponentConfig
@@ -11,9 +11,9 @@ from viam.components.generic import Generic as GenericComponent
 from viam.utils import ValueTypes
 
 try:
-    from models.led_commands import off_command, rainbow_comet_command
+    from models.led_commands import off_command, rainbow_comet_command, find_dependency
 except ModuleNotFoundError:
-    from .led_commands import off_command, rainbow_comet_command
+    from .led_commands import off_command, rainbow_comet_command, find_dependency
 
 
 class DefaultViz(Generic, EasyResource):
@@ -27,21 +27,17 @@ class DefaultViz(Generic, EasyResource):
     def new(
         cls, config: ComponentConfig, dependencies: Mapping[ResourceName, ResourceBase]
     ) -> Self:
-        return super().new(config, dependencies)
+        resource = super().new(config, dependencies)
+        module_name = config.attributes["led_module"]
+        resource.led_module = find_dependency(dependencies, module_name, resource.logger)
+        resource.logger.info("DefaultViz configured")
+        return resource
 
     @classmethod
-    def validate_config(cls, config: ComponentConfig) -> Sequence[str]:
+    def validate_config(cls, config: ComponentConfig) -> Tuple[Sequence[str], Sequence[str]]:
         if "led_module" not in config.attributes:
             raise ValueError("led_module must be provided")
-        return [config.attributes["led_module"]]
-
-    def reconfigure(
-        self, config: ComponentConfig, dependencies: Mapping[ResourceName, ResourceBase]
-    ):
-        module_name = config.attributes["led_module"]
-        self.led_module = dependencies[GenericComponent.get_resource_name(module_name)]
-        self.logger.info("DefaultViz configured")
-        return super().reconfigure(config, dependencies)
+        return ([config.attributes["led_module"]], [])
 
     async def do_command(
         self,

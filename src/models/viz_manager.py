@@ -1,4 +1,4 @@
-from typing import ClassVar, Mapping, Optional, Sequence
+from typing import ClassVar, Mapping, Optional, Sequence, Tuple
 import asyncio
 import time
 from datetime import datetime
@@ -16,9 +16,9 @@ from viam.components.generic import Generic as GenericComponent
 from viam.utils import ValueTypes
 
 try:
-    from models.led_commands import off_command
+    from models.led_commands import off_command, find_dependency
 except ModuleNotFoundError:
-    from .led_commands import off_command
+    from .led_commands import off_command, find_dependency
 
 
 class VizManager(Generic, EasyResource):
@@ -43,10 +43,44 @@ class VizManager(Generic, EasyResource):
     def new(
         cls, config: ComponentConfig, dependencies: Mapping[ResourceName, ResourceBase]
     ) -> Self:
-        return super().new(config, dependencies)
+        resource = super().new(config, dependencies)
+
+        resource._loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(resource._loop)
+
+        # Config values
+        resource._poll_interval = float(config.attributes["interval"]) if "interval" in config.attributes else 10.0
+        resource.rotation_interval = float(config.attributes["rotation_interval"]) if "rotation_interval" in config.attributes else 1800.0
+        resource.quiet_hours_start = int(config.attributes["quiet_hours_start"]) if "quiet_hours_start" in config.attributes else 1
+        resource.quiet_hours_end = int(config.attributes["quiet_hours_end"]) if "quiet_hours_end" in config.attributes else 9
+
+        # Resolve LED module (component dependency)
+        module_name = config.attributes["led_module"]
+        resource.led_module = find_dependency(dependencies, module_name, resource.logger)
+
+        # Resolve visualizer programs (service dependencies) and group by priority
+        resource.tiers = {}
+        for prog in list(config.attributes["programs"]):
+            prog_dict = dict(prog)
+            name = prog_dict["name"]
+            priority = int(prog_dict["priority"])
+            service = find_dependency(dependencies, name, resource.logger)
+            if priority not in resource.tiers:
+                resource.tiers[priority] = []
+            resource.tiers[priority].append({"name": name, "service": service})
+
+        resource.current_program = None
+        resource.activated_at = 0.0
+
+        resource._start_polling()
+        resource.logger.info(
+            f"VizManager configured: {len(resource.tiers)} tier(s), "
+            f"poll={resource._poll_interval}s, rotation={resource.rotation_interval}s"
+        )
+        return resource
 
     @classmethod
-    def validate_config(cls, config: ComponentConfig) -> Sequence[str]:
+    def validate_config(cls, config: ComponentConfig) -> Tuple[Sequence[str], Sequence[str]]:
         if "led_module" not in config.attributes:
             raise ValueError("led_module must be provided")
         if "programs" not in config.attributes:
@@ -64,47 +98,7 @@ class VizManager(Generic, EasyResource):
             if "priority" not in prog_dict:
                 raise ValueError("each program must have a 'priority'")
             deps.append(prog_dict["name"])
-        return deps
-
-    def reconfigure(
-        self, config: ComponentConfig, dependencies: Mapping[ResourceName, ResourceBase]
-    ):
-        self._stop_polling()
-
-        if self._loop is None:
-            self._loop = asyncio.new_event_loop()
-            asyncio.set_event_loop(self._loop)
-
-        # Config values
-        self._poll_interval = float(config.attributes.get("interval", 10.0))
-        self.rotation_interval = float(config.attributes.get("rotation_interval", 1800.0))
-        self.quiet_hours_start = int(config.attributes.get("quiet_hours_start", 1))
-        self.quiet_hours_end = int(config.attributes.get("quiet_hours_end", 9))
-
-        # Resolve LED module (component dependency)
-        module_name = config.attributes["led_module"]
-        self.led_module = dependencies[GenericComponent.get_resource_name(module_name)]
-
-        # Resolve visualizer programs (service dependencies) and group by priority
-        self.tiers = {}
-        for prog in list(config.attributes["programs"]):
-            prog_dict = dict(prog)
-            name = prog_dict["name"]
-            priority = int(prog_dict["priority"])
-            service = dependencies[Generic.get_resource_name(name)]
-            if priority not in self.tiers:
-                self.tiers[priority] = []
-            self.tiers[priority].append({"name": name, "service": service})
-
-        self.current_program = None
-        self.activated_at = 0.0
-
-        self._start_polling()
-        self.logger.info(
-            f"VizManager configured: {len(self.tiers)} tier(s), "
-            f"poll={self._poll_interval}s, rotation={self.rotation_interval}s"
-        )
-        return super().reconfigure(config, dependencies)
+        return (deps, [])
 
     def _start_polling(self):
         if self._scheduler is None:

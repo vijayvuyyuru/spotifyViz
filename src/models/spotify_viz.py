@@ -1,4 +1,4 @@
-from typing import ClassVar, Mapping, Optional, Sequence
+from typing import ClassVar, Mapping, Optional, Sequence, Tuple
 import asyncio
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.triggers.interval import IntervalTrigger
@@ -24,9 +24,9 @@ from viam.components.generic import Generic as GenericComponent
 from viam.utils import ValueTypes
 
 try:
-    from models.led_commands import off_command
+    from models.led_commands import off_command, find_dependency
 except ModuleNotFoundError:
-    from .led_commands import off_command
+    from .led_commands import off_command, find_dependency
 
 
 class SpotifyViz(Generic, EasyResource):
@@ -236,20 +236,48 @@ class SpotifyViz(Generic, EasyResource):
     def new(
         cls, config: ComponentConfig, dependencies: Mapping[ResourceName, ResourceBase]
     ) -> Self:
-        """This method creates a new instance of this Generic service.
-        The default implementation sets the name from the `config` parameter and then calls `reconfigure`.
+        resource = super().new(config, dependencies)
 
-        Args:
-            config (ComponentConfig): The configuration for this resource
-            dependencies (Mapping[ResourceName, ResourceBase]): The dependencies (both implicit and explicit)
+        resource._loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(resource._loop)
 
-        Returns:
-            Self: The resource
-        """
-        return super().new(config, dependencies)
+        resource._visualization_interval = float(config.attributes["interval"])
+        module_name = config.attributes["led_module"]
+        resource.logger.info(f"Module name: {module_name}")
+        resource.led_module = find_dependency(dependencies, module_name, resource.logger)
+
+        if "cache_paths" in config.attributes:
+            resource.cache_paths = list(config.attributes["cache_paths"])
+        else:
+            resource.cache_paths = [config.attributes["cache_path"]]
+
+        resource.spotify_clients = []
+        resource.active_client_index = None
+        resource.current_album_image_url = ""
+
+        resource.logger.info(f"Attempting to authenticate with Spotify ({len(resource.cache_paths)} account(s))")
+        for path in resource.cache_paths:
+            client = spotipy.Spotify(
+                auth_manager=SpotifyOAuth(
+                    scope=[
+                        "user-read-currently-playing",
+                        "user-read-playback-state",
+                        "user-read-private",
+                    ],
+                    client_id=config.attributes["client_id"],
+                    client_secret=config.attributes["client_secret"],
+                    redirect_uri=config.attributes["redirect_uri"],
+                    cache_path=path,
+                )
+            )
+            resource.spotify_clients.append(client)
+        resource.logger.info(f"Successfully authenticated {len(resource.spotify_clients)} Spotify client(s)")
+
+        resource._start_visualization()
+        return resource
 
     @classmethod
-    def validate_config(cls, config: ComponentConfig) -> Sequence[str]:
+    def validate_config(cls, config: ComponentConfig) -> Tuple[Sequence[str], Sequence[str]]:
         """This method allows you to validate the configuration object received from the machine,
         as well as to return any implicit dependencies based on that `config`.
 
@@ -257,7 +285,7 @@ class SpotifyViz(Generic, EasyResource):
             config (ComponentConfig): The configuration for this resource
 
         Returns:
-            Sequence[str]: A list of implicit dependencies
+            Tuple[Sequence[str], Sequence[str]]: A tuple of implicit and explicit dependencies
         """
         if "interval" in config.attributes:
             try:
@@ -288,54 +316,7 @@ class SpotifyViz(Generic, EasyResource):
             raise ValueError("client_secret must be provided")
         if "redirect_uri" not in config.attributes:
             raise ValueError("redirect_uri must be provided")
-        return [config.attributes["led_module"]]
-
-    def reconfigure(
-        self, config: ComponentConfig, dependencies: Mapping[ResourceName, ResourceBase]
-    ):
-        """This method allows you to dynamically update your service when it receives a new `config` object."""
-        self._stop_visualization()
-
-        # Initialize event loop if not already done
-        if self._loop is None:
-            self._loop = asyncio.new_event_loop()
-            asyncio.set_event_loop(self._loop)
-
-        # Update visualization interval from config if provided
-        self._visualization_interval = float(config.attributes["interval"])
-        module_name = config.attributes["led_module"]
-        self.logger.info(f"Module name: {module_name}")
-        self.led_module = dependencies[GenericComponent.get_resource_name(module_name)]
-        if "cache_paths" in config.attributes:
-            self.cache_paths = list(config.attributes["cache_paths"])
-        else:
-            self.cache_paths = [config.attributes["cache_path"]]
-
-        self.spotify_clients = []
-        self.active_client_index = None
-        self.current_album_image_url = ""
-
-        self.logger.info(f"Attempting to authenticate with Spotify ({len(self.cache_paths)} account(s))")
-        for path in self.cache_paths:
-            client = spotipy.Spotify(
-                auth_manager=SpotifyOAuth(
-                    scope=[
-                        "user-read-currently-playing",
-                        "user-read-playback-state",
-                        "user-read-private",
-                    ],
-                    client_id=config.attributes["client_id"],
-                    client_secret=config.attributes["client_secret"],
-                    redirect_uri=config.attributes["redirect_uri"],
-                    cache_path=path,
-                )
-            )
-            self.spotify_clients.append(client)
-        self.logger.info(f"Successfully authenticated {len(self.spotify_clients)} Spotify client(s)")
-        # Start new visualization
-        self._start_visualization()
-
-        return super().reconfigure(config, dependencies)
+        return ([config.attributes["led_module"]], [])
 
     async def do_command(
         self,
@@ -381,5 +362,6 @@ class SpotifyViz(Generic, EasyResource):
         self._stop_visualization()
         self.active_client_index = None
         self.spotify_clients = []
-        self._loop.close()
-        self._loop = None
+        if self._loop:
+            self._loop.close()
+            self._loop = None

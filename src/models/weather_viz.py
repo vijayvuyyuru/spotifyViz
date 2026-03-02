@@ -1,4 +1,4 @@
-from typing import ClassVar, Mapping, Optional, Sequence
+from typing import ClassVar, Mapping, Optional, Sequence, Tuple
 
 from typing_extensions import Self
 from viam.proto.app.robot import ComponentConfig
@@ -19,17 +19,13 @@ class WeatherViz(Generic, EasyResource):
     def new(
         cls, config: ComponentConfig, dependencies: Mapping[ResourceName, ResourceBase]
     ) -> Self:
-        return super().new(config, dependencies)
+        resource = super().new(config, dependencies)
+        resource.logger.info("WeatherViz configured")
+        return resource
 
     @classmethod
-    def validate_config(cls, config: ComponentConfig) -> Sequence[str]:
-        return []
-
-    def reconfigure(
-        self, config: ComponentConfig, dependencies: Mapping[ResourceName, ResourceBase]
-    ):
-        self.logger.info("WeatherViz configured")
-        return super().reconfigure(config, dependencies)
+    def validate_config(cls, config: ComponentConfig) -> Tuple[Sequence[str], Sequence[str]]:
+        return ([], [])
 
     async def do_command(
         self,
