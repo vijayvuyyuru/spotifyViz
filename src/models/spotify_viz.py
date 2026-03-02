@@ -273,7 +273,6 @@ class SpotifyViz(Generic, EasyResource):
             resource.spotify_clients.append(client)
         resource.logger.info(f"Successfully authenticated {len(resource.spotify_clients)} Spotify client(s)")
 
-        resource._start_visualization()
         return resource
 
     @classmethod

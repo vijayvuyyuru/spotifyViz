@@ -107,6 +107,7 @@ class VizManager(Generic, EasyResource):
                 self._poll,
                 trigger=IntervalTrigger(seconds=int(self._poll_interval)),
                 id="viz_manager_poll",
+                next_run_time=datetime.now(),
             )
             self._scheduler.start()
 

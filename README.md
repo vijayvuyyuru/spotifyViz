@@ -6,7 +6,7 @@ Currently provided models:
 - **spotify-viz** — drives LEDs from Spotify album art colors (supports multi-account stickiness)
 - **default-viz** — always-active default LED animation (rainbow comet fallback)
 - **viz-manager** — priority-based orchestrator that polls visualizers, rotates same-tier programs, and enforces quiet hours
-- **weather-viz** — (coming soon) weather-based LED visualizer
+- **weather-viz** — drives LEDs with weather-appropriate animations from a Viam sensor
 
 ## Model vijayapt:spotify-viz:spotify-viz
 
@@ -185,16 +185,71 @@ A priority-based visualizer orchestrator. Polls visualizer services for status, 
 
 ## Model vijayapt:spotify-viz:weather-viz
 
-A weather-based LED visualizer. This model is currently a stub — lifecycle methods are wired up but no real logic is implemented yet.
+A weather-based LED visualizer that polls a Viam weather sensor for condition codes and drives 3 LED strips with weather-appropriate animations. Always reports active (weather is always available), making it a reliable mid-priority program for the viz-manager.
 
 ### Configuration
 
-No required attributes yet. The model accepts an empty config:
-
 ```json
-{}
+{
+  "interval": <float>,
+  "led_module": <string>,
+  "weather_sensor": <string>
+}
 ```
+
+| Name | Type | Inclusion | Description |
+|------|------|-----------|-------------|
+| `interval` | float | Required | Polling interval in seconds (how often to check the weather sensor) |
+| `led_module` | string | Required | Name of the dependent LED generic component |
+| `weather_sensor` | string | Required | Name of the dependent Viam sensor component providing weather readings |
+
+### Weather Sensor Contract
+
+The sensor must return readings with at least:
+- `code` (int) — WeatherAPI condition code
+- `outside_f` (number) — temperature in Fahrenheit (used for hot/cold color selection)
+
+Optional fields used for status: `condition` (string).
+
+### Weather Animations
+
+Animations are driven by a **2D matrix**: weather category × temperature. The 3 LED rings each serve a role:
+
+- **Ring 0 (outer)** — weather condition color
+- **Ring 1 (middle)** — temperature color
+- **Ring 2 (inner)** — temperature color (deeper shade)
+
+**Condition × Temperature matrix:**
+
+| | Hot (≥60°F) | Cold (<60°F) |
+|---|---|---|
+| **Sunny** (1000) | yellow / hot pink / red | yellow / purple / blue |
+| **Precipitation** (rain, snow, freezing) | cyan / hot pink / red | cyan / purple / blue |
+| **Cloudy** (overcast, fog, mist) | off / hot pink / red | off / purple / blue |
+
+**Special cases** (temperature-independent):
+
+| Category | Ring 0 | Ring 1 | Ring 2 |
+|----------|--------|--------|--------|
+| **Thunder** ("all of the above") | orange `[255,70,0]` | purple `[150,0,255]` | yellow `[255,220,50]` |
+| **Unknown** ("none of the above") | green `[50,250,10]` | hot pink `[255,0,120]` | red `[255,0,5]` |
+
+The LED command is only sent when the weather code or temperature band changes, avoiding redundant updates.
 
 ### Commands
 
-`do_command` is not yet implemented and returns `{"error": "Not implemented"}`.
+| Command | Description |
+|---------|-------------|
+| `{"command": "on"}` | Starts (or restarts) the weather polling scheduler |
+| `{"command": "off"}` | Stops the weather polling scheduler |
+| `{"command": "status"}` | Always returns `{"active": true, "description": "<condition>, <temp>F"}` using cached readings |
+
+### Example Configuration
+
+```json
+{
+  "interval": 60.0,
+  "led_module": "led-box",
+  "weather_sensor": "weather-1"
+}
+```
