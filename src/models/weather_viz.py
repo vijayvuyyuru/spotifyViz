@@ -17,9 +17,9 @@ from viam.components.sensor import Sensor
 from viam.utils import ValueTypes
 
 try:
-    from models.led_commands import off_command, find_dependency
+    from models.led_commands import off_command, find_dependency, FX_SOLID, FX_BREATHE
 except ModuleNotFoundError:
-    from .led_commands import off_command, find_dependency
+    from .led_commands import off_command, find_dependency, FX_SOLID, FX_BREATHE
 
 
 class WeatherViz(Generic, EasyResource):
@@ -127,19 +127,19 @@ class WeatherViz(Generic, EasyResource):
 
             if category == "cloudy":
                 # Cloudy outer ring is off (outline only in the design)
-                return {
-                    "0": {"set_animation": "solid", "color": "black", "speed": 1.0},
-                    "1": {"set_animation": "pulse", "color": mid, "speed": 0.001, "period": 12},
-                    "2": {"set_animation": "pulse", "color": inner, "speed": 0.001, "period": 8},
-                }
+                return {"on": True, "seg": [
+                    {"id": 0, "fx": FX_SOLID, "col": [[0, 0, 0]]},
+                    {"id": 1, "fx": FX_BREATHE, "col": [mid], "sx": 116, "ix": 255},
+                    {"id": 2, "fx": FX_BREATHE, "col": [inner], "sx": 164, "ix": 255},
+                ]}
 
             outer = outer_map[category]
 
-        return {
-            "0": {"set_animation": "pulse", "color": outer, "speed": 0.001, "period": 10},
-            "1": {"set_animation": "pulse", "color": mid, "speed": 0.001, "period": 12},
-            "2": {"set_animation": "pulse", "color": inner, "speed": 0.001, "period": 8},
-        }
+        return {"on": True, "seg": [
+            {"id": 0, "fx": FX_BREATHE, "col": [outer], "sx": 140, "ix": 255},
+            {"id": 1, "fx": FX_BREATHE, "col": [mid], "sx": 116, "ix": 255},
+            {"id": 2, "fx": FX_BREATHE, "col": [inner], "sx": 164, "ix": 255},
+        ]}
 
     # ── Scheduler ─────────────────────────────────────────────────────
 

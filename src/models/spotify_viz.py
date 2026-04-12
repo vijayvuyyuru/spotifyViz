@@ -24,9 +24,9 @@ from viam.components.generic import Generic as GenericComponent
 from viam.utils import ValueTypes
 
 try:
-    from models.led_commands import off_command, find_dependency
+    from models.led_commands import off_command, find_dependency, FX_BREATHE, FX_METEOR
 except ModuleNotFoundError:
-    from .led_commands import off_command, find_dependency
+    from .led_commands import off_command, find_dependency, FX_BREATHE, FX_METEOR
 
 
 class SpotifyViz(Generic, EasyResource):
@@ -88,7 +88,7 @@ class SpotifyViz(Generic, EasyResource):
         pil_img: Image.Image,
         palette_size=32,
         num_colors=3,
-        min_distance=0.2,
+        min_distance=0.15,
         min_value=0.15,
     ):
         # Resize image to speed up processing
@@ -135,9 +135,9 @@ class SpotifyViz(Generic, EasyResource):
             while len(enhanced_colors) < 3:
                 enhanced_colors.append(most_common_color)
 
-        led_commands = {}
-        speed = random.uniform(0.001, 0.005)
-        tail_length = random.randint(70, 144)
+        segments = []
+        comet_sx = random.randint(80, 180)
+        comet_ix = random.randint(124, 255)
         for i, color in enumerate(enhanced_colors):
             # Randomly choose between pulse and comet
             if should_comet:
@@ -150,17 +150,22 @@ class SpotifyViz(Generic, EasyResource):
                 else:
                     animation_type = "pulse"
 
-            command = {"set_animation": animation_type, "color": color, "speed": speed}
+            seg = {"id": i, "col": [color], "pal": 0}
 
-            # Set speed based on animation type
             if animation_type == "pulse":
-                command["speed"] = 0.001
-                command["period"] = random.randint(5, 15)
+                seg["fx"] = FX_BREATHE
+                period = random.randint(5, 15)
+                # Shorter period = faster breathing; map inversely to sx
+                seg["sx"] = max(40, min(255, 260 - (period * 12)))
+                seg["ix"] = 255
             else:  # comet
-                command["tail_length"] = tail_length
+                seg["fx"] = FX_METEOR
+                seg["sx"] = comet_sx
+                seg["ix"] = comet_ix
 
-            led_commands[str(i)] = command
-        return led_commands
+            segments.append(seg)
+
+        return {"on": True, "seg": segments}
 
     async def visualize(self):
         playback = None
@@ -204,8 +209,9 @@ class SpotifyViz(Generic, EasyResource):
         image = Image.open(BytesIO(response.content))
         blurred_image = self.blur_image(image)
         dominant_colors = self.get_dominant_colors(blurred_image)
-        enhanced_colors = self.enhance_colors(dominant_colors)
-        led_commands = self.generate_do_command(enhanced_colors)
+        # enhanced_colors = self.enhance_colors(dominant_colors, saturation_factor=1.1, value_factor=1.1)
+        led_commands = self.generate_do_command(dominant_colors)
+        self.logger.info(f"Sending LED command: {led_commands}")
 
         await self.led_module.do_command(led_commands)
 
@@ -349,9 +355,12 @@ class SpotifyViz(Generic, EasyResource):
                     item = result.get("item", {})
                     track = item.get("name", "Unknown")
                     artists = ", ".join(a["name"] for a in item.get("artists", []))
+                    album_images = item.get("album", {}).get("images", [])
+                    album_url = album_images[1]["url"] if len(album_images) > 1 else (album_images[0]["url"] if album_images else "")
                     return {
                         "active": True,
                         "description": f"Playing: {track} by {artists}",
+                        "album_url": album_url,
                     }
             except Exception as e:
                 self.logger.warning(f"Error checking playback status: {e}")
