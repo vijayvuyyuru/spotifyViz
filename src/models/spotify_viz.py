@@ -405,8 +405,12 @@ class SpotifyViz(Camera, EasyResource):
                 except Exception as e:
                     self.logger.warning(f"Error polling client {i}: {e}")
 
-        # No one is playing — do nothing; the manager will handle fallback
+        # No one is playing — stop the animator if running, let the manager handle fallback
         if playback is None:
+            if self._animator is not None:
+                self._animator.stop()
+                self._animator = None
+                self.logger.info("Stopped rotation animator — no playback")
             return
 
         # Extract album art and drive LEDs
@@ -522,6 +526,7 @@ class SpotifyViz(Camera, EasyResource):
         resource.spotify_clients = []
         resource.active_client_index = None
         resource.current_album_image_url = ""
+        resource._animator = None
 
         resource.logger.info(f"Attempting to authenticate with Spotify ({len(resource.cache_paths)} account(s))")
         for path in resource.cache_paths:
