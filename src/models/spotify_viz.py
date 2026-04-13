@@ -1,4 +1,4 @@
-from typing import ClassVar, Mapping, Optional, Sequence, Tuple
+from typing import Any, ClassVar, Dict, Mapping, Optional, Sequence, Tuple
 import asyncio
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.triggers.interval import IntervalTrigger
@@ -7,7 +7,7 @@ from io import BytesIO
 import requests
 import spotipy
 from spotipy.oauth2 import SpotifyOAuth
-from PIL import Image, ImageFilter
+from PIL import Image, ImageDraw, ImageFilter
 
 import colorsys
 import random
@@ -15,21 +15,37 @@ import random
 
 from typing_extensions import Self
 from viam.proto.app.robot import ComponentConfig
-from viam.proto.common import ResourceName
+from viam.proto.common import ResourceName, ResponseMetadata
+from viam.proto.component.camera import GetPropertiesResponse
 from viam.resource.base import ResourceBase
 from viam.resource.easy_resource import EasyResource
 from viam.resource.types import Model, ModelFamily
-from viam.services.generic import *
+from viam.components.camera import Camera
 from viam.components.generic import Generic as GenericComponent
+from viam.media.video import NamedImage, CameraMimeType
 from viam.utils import ValueTypes
 
 try:
-    from models.led_commands import off_command, find_dependency, FX_BREATHE, FX_METEOR
+    from models.led_commands import (
+        off_command, find_dependency,
+        FX_BREATHE, FX_METEOR, FX_RAINBOW, FX_SOLID,
+    )
 except ModuleNotFoundError:
-    from .led_commands import off_command, find_dependency, FX_BREATHE, FX_METEOR
+    from .led_commands import (
+        off_command, find_dependency,
+        FX_BREATHE, FX_METEOR, FX_RAINBOW, FX_SOLID,
+    )
+
+FX_NAMES = {FX_SOLID: "Solid", FX_BREATHE: "Breathe", FX_RAINBOW: "Rainbow", FX_METEOR: "Meteor"}
 
 
-class SpotifyViz(Generic, EasyResource):
+def _contrast_color(rgb: tuple) -> tuple:
+    r, g, b = rgb
+    luminance = (0.299 * r + 0.587 * g + 0.114 * b) / 255
+    return (0, 0, 0) if luminance > 0.5 else (255, 255, 255)
+
+
+class SpotifyViz(Camera, EasyResource):
     # To enable debug-level logging, either run viam-server with the --debug option,
     # or configure your resource/machine to display debug logs.
     MODEL: ClassVar[Model] = Model(
@@ -45,6 +61,8 @@ class SpotifyViz(Generic, EasyResource):
     _scheduler = None
     _visualization_interval = 5.0
     _loop = None
+    _last_image: bytes | None = None
+    _last_track_info: str = ""
 
     def blur_image(self, image: Image.Image, blur_radius: float = 3.0) -> Image.Image:
         return image.filter(ImageFilter.GaussianBlur(radius=blur_radius))
@@ -205,13 +223,23 @@ class SpotifyViz(Generic, EasyResource):
         if album_image_url == self.current_album_image_url:
             return
         self.current_album_image_url = album_image_url
+
+        item = playback.get("item", {})
+        track = item.get("name", "Unknown")
+        artists = ", ".join(a["name"] for a in item.get("artists", []))
+        self._last_track_info = f"{track} — {artists}"
+
         response = requests.get(album_image_url)
-        image = Image.open(BytesIO(response.content))
-        blurred_image = self.blur_image(image)
-        dominant_colors = self.get_dominant_colors(blurred_image)
-        # enhanced_colors = self.enhance_colors(dominant_colors, saturation_factor=1.1, value_factor=1.1)
+        album_image = Image.open(BytesIO(response.content)).convert("RGB")
+        blurred_image = self.blur_image(album_image)
+        all_colors = self.get_dominant_colors(blurred_image, num_colors=10)
+        dominant_colors = all_colors[:3]
         led_commands = self.generate_do_command(dominant_colors)
         self.logger.info(f"Sending LED command: {led_commands}")
+
+        self._last_image = self._render_debug_image(
+            album_image, dominant_colors, all_colors, led_commands,
+        )
 
         await self.led_module.do_command(led_commands)
 
@@ -365,6 +393,98 @@ class SpotifyViz(Generic, EasyResource):
             except Exception as e:
                 self.logger.warning(f"Error checking playback status: {e}")
         return {"active": False, "description": "No playback"}
+
+    def _render_debug_image(
+        self, album_image: Image.Image, dominant_colors: list,
+        all_colors: list, led_commands: dict,
+    ) -> bytes:
+        segments = led_commands.get("seg", [])
+
+        album_size = 300
+        swatch_area_size = 300
+        info_width = 300
+        padding = 20
+        total_width = album_size + padding + swatch_area_size + padding + info_width
+        total_height = max(album_size, swatch_area_size) + 2 * padding
+        canvas = Image.new("RGB", (total_width, total_height), (30, 30, 30))
+        draw = ImageDraw.Draw(canvas)
+
+        # Left: album art
+        resized_album = album_image.resize((album_size, album_size))
+        canvas.paste(resized_album, (0, padding))
+
+        # Track info below album
+        if self._last_track_info:
+            draw.text((4, padding + album_size + 4), self._last_track_info[:50], fill=(200, 200, 200))
+
+        # Center: overlapping color squares (seg 0 largest, seg 2 smallest)
+        cx = album_size + padding + swatch_area_size // 2
+        cy = padding + swatch_area_size // 2
+        sizes = [240, 160, 80]
+        for i, size in enumerate(sizes):
+            if i < len(dominant_colors):
+                color = tuple(int(c) for c in dominant_colors[i])
+            else:
+                color = (128, 128, 128)
+            x0 = cx - size // 2
+            y0 = cy - size // 2
+            draw.rectangle([x0, y0, x0 + size, y0 + size], fill=color)
+            draw.text((x0 + 4, y0 + 2), f"seg {i}", fill=_contrast_color(color))
+
+        # Right: info panel
+        info_x = album_size + padding + swatch_area_size + padding
+        y = padding
+
+        draw.text((info_x, y), "Segments:", fill=(255, 255, 255))
+        y += 20
+        for seg in segments:
+            fx_name = FX_NAMES.get(seg.get("fx", -1), f"fx={seg.get('fx')}")
+            col = seg.get("col", [[0, 0, 0]])[0]
+            sx = seg.get("sx", "?")
+            ix = seg.get("ix", "?")
+            draw.text((info_x, y), f"  [{seg['id']}] {fx_name} sx={sx} ix={ix}", fill=(255, 255, 255))
+            y += 18
+            draw.text((info_x, y), f"      col={col}", fill=tuple(int(c) for c in col))
+            y += 22
+
+        y += 10
+        draw.text((info_x, y), f"Colors ({len(all_colors)}):", fill=(255, 255, 255))
+        y += 20
+        for i, color in enumerate(all_colors[:10]):
+            color_tuple = tuple(int(c) for c in color)
+            draw.rectangle([info_x, y, info_x + 14, y + 14], fill=color_tuple)
+            draw.text((info_x + 20, y), f"[{color[0]}, {color[1]}, {color[2]}]", fill=(200, 200, 200))
+            y += 18
+
+        if len(all_colors) > 10:
+            draw.text((info_x, y), f"  ...+{len(all_colors) - 10} more", fill=(150, 150, 150))
+
+        buf = BytesIO()
+        canvas.save(buf, format="JPEG")
+        return buf.getvalue()
+
+    async def get_images(
+        self,
+        *,
+        filter_source_names: Optional[Sequence[str]] = None,
+        extra: Optional[Dict[str, Any]] = None,
+        timeout: Optional[float] = None,
+        **kwargs,
+    ) -> Tuple[Sequence[NamedImage], ResponseMetadata]:
+        if self._last_image is None:
+            placeholder = Image.new("RGB", (300, 100), (30, 30, 30))
+            draw = ImageDraw.Draw(placeholder)
+            draw.text((10, 40), "No playback yet", fill=(255, 255, 255))
+            buf = BytesIO()
+            placeholder.save(buf, format="JPEG")
+            return ([NamedImage("spotify-viz", buf.getvalue(), CameraMimeType.JPEG)], ResponseMetadata())
+        return ([NamedImage("spotify-viz", self._last_image, CameraMimeType.JPEG)], ResponseMetadata())
+
+    async def get_point_cloud(self, *, extra=None, timeout=None, **kwargs):
+        raise NotImplementedError("Point cloud not supported")
+
+    async def get_properties(self, *, timeout=None, **kwargs):
+        return GetPropertiesResponse()
 
     async def close(self):
         self._stop_visualization()

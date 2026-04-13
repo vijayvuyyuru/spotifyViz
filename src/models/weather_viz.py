@@ -1,19 +1,23 @@
-from typing import ClassVar, Mapping, Optional, Sequence, Tuple
+from typing import Any, ClassVar, Dict, Mapping, Optional, Sequence, Tuple
 import asyncio
 from datetime import datetime
+from io import BytesIO
 
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.triggers.interval import IntervalTrigger
+from PIL import Image, ImageDraw
 
 from typing_extensions import Self
 from viam.proto.app.robot import ComponentConfig
-from viam.proto.common import ResourceName
+from viam.proto.common import ResourceName, ResponseMetadata
+from viam.proto.component.camera import GetPropertiesResponse
 from viam.resource.base import ResourceBase
 from viam.resource.easy_resource import EasyResource
 from viam.resource.types import Model, ModelFamily
-from viam.services.generic import *
+from viam.components.camera import Camera
 from viam.components.generic import Generic as GenericComponent
 from viam.components.sensor import Sensor
+from viam.media.video import NamedImage, CameraMimeType
 from viam.utils import ValueTypes
 
 try:
@@ -21,8 +25,10 @@ try:
 except ModuleNotFoundError:
     from .led_commands import off_command, find_dependency, FX_SOLID, FX_BREATHE
 
+FX_NAMES = {FX_SOLID: "Solid", FX_BREATHE: "Breathe"}
 
-class WeatherViz(Generic, EasyResource):
+
+class WeatherViz(Camera, EasyResource):
     MODEL: ClassVar[Model] = Model(
         ModelFamily("vijayapt", "spotify-viz"), "weather-viz"
     )
@@ -34,22 +40,19 @@ class WeatherViz(Generic, EasyResource):
     _scheduler = None
     _poll_interval = 60.0
     _loop = None
+    _last_image: bytes | None = None
 
     # ── Color palette ─────────────────────────────────────────────────
-    # Outer ring colors — determined by weather condition
-    COLOR_SUNNY: ClassVar[list] = [255, 220, 50]       # warm yellow
-    COLOR_PRECIP: ClassVar[list] = [69, 255, 226]      # cyan
-    COLOR_THUNDER: ClassVar[list] = [255, 70, 0]       # orange ("all of the above")
-    COLOR_DEFAULT: ClassVar[list] = [50, 250, 10]      # green ("none of the above")
-    # Cloudy: outer ring off — see _generate_animation
+    COLOR_SUNNY: ClassVar[list] = [255, 220, 50]
+    COLOR_PRECIP: ClassVar[list] = [69, 255, 226]
+    COLOR_THUNDER: ClassVar[list] = [255, 70, 0]
+    COLOR_DEFAULT: ClassVar[list] = [50, 250, 10]
 
-    # Inner ring colors — determined by temperature
-    COLOR_HOT_MID: ClassVar[list] = [255, 0, 120]      # hot pink
-    COLOR_HOT_INNER: ClassVar[list] = [255, 0, 5]      # red
-    COLOR_COLD_MID: ClassVar[list] = [150, 0, 255]     # purple
-    COLOR_COLD_INNER: ClassVar[list] = [0, 0, 255]     # blue
+    COLOR_HOT_MID: ClassVar[list] = [255, 0, 120]
+    COLOR_HOT_INNER: ClassVar[list] = [255, 0, 5]
+    COLOR_COLD_MID: ClassVar[list] = [150, 0, 255]
+    COLOR_COLD_INNER: ClassVar[list] = [0, 0, 255]
 
-    # Thunder inner is a special fixed combo (yellow, not temperature-based)
     COLOR_THUNDER_INNER: ClassVar[list] = [255, 220, 50]
 
     TEMP_THRESHOLD_F: ClassVar[float] = 60.0
@@ -57,25 +60,20 @@ class WeatherViz(Generic, EasyResource):
     # ── Weather code classification ───────────────────────────────────
     SUNNY_CODES: ClassVar[frozenset] = frozenset({1000})
     CLOUDY_CODES: ClassVar[frozenset] = frozenset({
-        1003, 1006, 1009,       # partly cloudy → overcast
-        1030, 1135, 1147,       # mist / fog / freezing fog
+        1003, 1006, 1009, 1030, 1135, 1147,
     })
     THUNDER_CODES: ClassVar[frozenset] = frozenset({
         1087, 1273, 1276, 1279, 1282,
     })
     PRECIP_CODES: ClassVar[frozenset] = frozenset({
-        # Rain
         1063, 1150, 1153, 1180, 1183, 1186, 1189, 1192, 1195, 1240, 1243, 1246,
-        # Snow
         1066, 1114, 1117, 1210, 1213, 1216, 1219, 1222, 1225, 1255, 1258,
-        # Freezing rain / sleet / ice
         1069, 1072, 1168, 1171, 1198, 1201, 1204, 1207, 1237, 1249, 1252, 1261, 1264,
     })
 
     # ── Classification ────────────────────────────────────────────────
 
     def _classify_weather(self, code: int) -> str:
-        """Classify a WeatherAPI code into a condition category."""
         if code in self.SUNNY_CODES:
             return "sunny"
         if code in self.CLOUDY_CODES:
@@ -93,31 +91,19 @@ class WeatherViz(Generic, EasyResource):
     # ── Animation generation ──────────────────────────────────────────
 
     def _generate_animation(self, readings: dict) -> dict:
-        """Map (weather category × temperature) to a 3-ring LED command.
-
-        Ring 0 (outer) = weather condition color
-        Ring 1 (mid)   = temperature color
-        Ring 2 (inner) = temperature color (deeper shade)
-
-        Special cases: thunder ("all of the above") and default ("none of
-        the above") use fixed color combos independent of temperature.
-        """
         code = int(readings.get("code", 0))
         category = self._classify_weather(code)
         hot = self._is_hot(readings)
 
         if category == "thunder":
-            # "All of the above" — fixed special combo
             outer = self.COLOR_THUNDER
             mid = self.COLOR_COLD_MID
             inner = self.COLOR_THUNDER_INNER
         elif category == "default":
-            # "None of the above" — fixed fallback
             outer = self.COLOR_DEFAULT
             mid = self.COLOR_HOT_MID
             inner = self.COLOR_HOT_INNER
         else:
-            # Standard matrix: condition × temperature
             outer_map = {
                 "sunny": self.COLOR_SUNNY,
                 "precipitation": self.COLOR_PRECIP,
@@ -126,7 +112,6 @@ class WeatherViz(Generic, EasyResource):
             inner = self.COLOR_HOT_INNER if hot else self.COLOR_COLD_INNER
 
             if category == "cloudy":
-                # Cloudy outer ring is off (outline only in the design)
                 return {"on": True, "seg": [
                     {"id": 0, "fx": FX_SOLID, "col": [[0, 0, 0]]},
                     {"id": 1, "fx": FX_BREATHE, "col": [mid], "sx": 116, "ix": 255},
@@ -141,10 +126,60 @@ class WeatherViz(Generic, EasyResource):
             {"id": 2, "fx": FX_BREATHE, "col": [inner], "sx": 164, "ix": 255},
         ]}
 
+    # ── Debug image ──────────────────────────────────────────────────
+
+    def _render_debug_image(self, readings: dict, led_command: dict) -> bytes:
+        width, height = 500, 300
+        canvas = Image.new("RGB", (width, height), (30, 30, 30))
+        draw = ImageDraw.Draw(canvas)
+
+        code = int(readings.get("code", 0))
+        category = self._classify_weather(code)
+        hot = self._is_hot(readings)
+        condition = readings.get("condition", "Unknown")
+        temp = readings.get("outside_f", "?")
+
+        # Header
+        y = 15
+        draw.text((20, y), "Weather Viz", fill=(255, 255, 255))
+        y += 25
+        draw.text((20, y), f"{condition} (code {code})", fill=(200, 200, 200))
+        y += 20
+        draw.text((20, y), f"Category: {category}  |  Temp: {temp}F ({'hot' if hot else 'cold'})", fill=(200, 200, 200))
+        y += 30
+
+        # Color swatches for the 3 rings
+        segments = led_command.get("seg", [])
+        ring_labels = ["Outer (weather)", "Mid (temp)", "Inner (temp)"]
+        for i, seg in enumerate(segments):
+            col = seg.get("col", [[0, 0, 0]])[0]
+            color_tuple = tuple(int(c) for c in col)
+            fx_name = FX_NAMES.get(seg.get("fx", -1), f"fx={seg.get('fx')}")
+            sx = seg.get("sx", "?")
+            ix = seg.get("ix", "?")
+
+            draw.rectangle([20, y, 50, y + 30], fill=color_tuple)
+            label = ring_labels[i] if i < len(ring_labels) else f"Ring {i}"
+            draw.text((60, y + 2), f"Seg {i} — {label}", fill=(255, 255, 255))
+            draw.text((60, y + 16), f"{fx_name} sx={sx} ix={ix} col={list(col)}", fill=(180, 180, 180))
+            y += 40
+
+        # Raw readings
+        y += 10
+        draw.text((20, y), "Readings:", fill=(255, 255, 255))
+        y += 18
+        for key in ["outside_f", "humidity", "code", "condition"]:
+            if key in readings:
+                draw.text((30, y), f"{key}: {readings[key]}", fill=(180, 180, 180))
+                y += 16
+
+        buf = BytesIO()
+        canvas.save(buf, format="JPEG")
+        return buf.getvalue()
+
     # ── Scheduler ─────────────────────────────────────────────────────
 
     def _start_visualization(self):
-        """Start the weather polling scheduler."""
         if self._scheduler is None:
             self._scheduler = AsyncIOScheduler()
             self._scheduler.add_job(
@@ -154,13 +189,12 @@ class WeatherViz(Generic, EasyResource):
                 next_run_time=datetime.now(),
             )
             self._scheduler.start()
-            self._last_cache_key = None  # force fresh LED update on next poll
+            self._last_cache_key = None
             self.logger.info(
                 f"Started weather scheduler with interval {int(self._poll_interval)}s"
             )
 
     def _stop_visualization(self):
-        """Stop the weather polling scheduler."""
         if self._scheduler is not None:
             self._scheduler.remove_job("weather_viz_job")
             self._scheduler.shutdown()
@@ -171,7 +205,6 @@ class WeatherViz(Generic, EasyResource):
     # ── Poll method ───────────────────────────────────────────────────
 
     async def _update_weather(self):
-        """Poll the weather sensor, classify condition × temperature, send to LEDs."""
         try:
             readings = await self.weather_sensor.get_readings()
             self._last_readings = readings
@@ -181,9 +214,10 @@ class WeatherViz(Generic, EasyResource):
             cache_key = (code, hot)
 
             if cache_key == self._last_cache_key:
-                return  # same condition + temperature band — skip
+                return
 
             led_command = self._generate_animation(readings)
+            self._last_image = self._render_debug_image(readings, led_command)
             await self.led_module.do_command(led_command)
 
             self._last_cache_key = cache_key
@@ -259,13 +293,36 @@ class WeatherViz(Generic, EasyResource):
         return {"error": "Unknown command"}
 
     def _get_status(self) -> Mapping[str, ValueTypes]:
-        """Always reports active — weather is always available.
-        Uses cached readings for the description."""
         if self._last_readings:
             condition = self._last_readings.get("condition", "Unknown")
             temp = self._last_readings.get("outside_f", "?")
             return {"active": True, "description": f"{condition}, {temp}F"}
         return {"active": True, "description": "Waiting for first reading"}
+
+    # ── Camera methods ────────────────────────────────────────────────
+
+    async def get_images(
+        self,
+        *,
+        filter_source_names: Optional[Sequence[str]] = None,
+        extra: Optional[Dict[str, Any]] = None,
+        timeout: Optional[float] = None,
+        **kwargs,
+    ) -> Tuple[Sequence[NamedImage], ResponseMetadata]:
+        if self._last_image is None:
+            placeholder = Image.new("RGB", (300, 100), (30, 30, 30))
+            draw = ImageDraw.Draw(placeholder)
+            draw.text((10, 40), "Waiting for weather data", fill=(255, 255, 255))
+            buf = BytesIO()
+            placeholder.save(buf, format="JPEG")
+            return ([NamedImage("weather-viz", buf.getvalue(), CameraMimeType.JPEG)], ResponseMetadata())
+        return ([NamedImage("weather-viz", self._last_image, CameraMimeType.JPEG)], ResponseMetadata())
+
+    async def get_point_cloud(self, *, extra=None, timeout=None, **kwargs):
+        raise NotImplementedError("Point cloud not supported")
+
+    async def get_properties(self, *, timeout=None, **kwargs):
+        return GetPropertiesResponse()
 
     async def close(self):
         self._stop_visualization()

@@ -264,10 +264,22 @@ class VizManager(Generic, EasyResource):
                         description = result.get("description", self.current_program)
                     except Exception:
                         description = self.current_program
+
+            # Build tier summary
+            tier_summary = {}
+            for priority in sorted(self.tiers.keys(), reverse=True):
+                programs = self.tiers[priority]
+                tier_summary[str(priority)] = [p["name"] for p in programs]
+
+            elapsed = time.monotonic() - self.activated_at if self.activated_at else 0.0
+
             return {
                 "active_program": self.current_program,
                 "description": description,
                 "quiet_hours": self._is_quiet_hours(),
+                "tiers": tier_summary,
+                "rotation_elapsed_s": round(elapsed, 1),
+                "rotation_interval_s": self.rotation_interval,
             }
         return {"error": "Unknown command"}
 
