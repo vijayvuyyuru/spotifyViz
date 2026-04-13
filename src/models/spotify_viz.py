@@ -410,6 +410,7 @@ class SpotifyViz(Camera, EasyResource):
             if self._animator is not None:
                 self._animator.stop()
                 self._animator = None
+                self.current_album_image_url = ""  # force re-process on resume
                 self.logger.info("Stopped rotation animator — no playback")
             return
 
