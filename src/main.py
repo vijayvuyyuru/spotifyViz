@@ -20,6 +20,11 @@ try:
 except ModuleNotFoundError:
     from .models.viz_manager import VizManager
 
+try:
+    from models.calibration_viz import CalibrationViz
+except ModuleNotFoundError:
+    from .models.calibration_viz import CalibrationViz
+
 
 
 if __name__ == '__main__':

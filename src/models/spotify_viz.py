@@ -10,7 +10,10 @@ from spotipy.oauth2 import SpotifyOAuth
 from PIL import Image, ImageDraw, ImageFilter
 
 import colorsys
+import math
 import random
+import threading
+import time
 
 
 from typing_extensions import Self
@@ -45,6 +48,72 @@ def _contrast_color(rgb: tuple) -> tuple:
     return (0, 0, 0) if luminance > 0.5 else (255, 255, 255)
 
 
+class RotationAnimator:
+    """Runs a background thread that rotates sACN ring data by 1 LED per tick.
+
+    Each tick shifts all 3 rings forward (or backward if reverse=True) by 1 pixel,
+    then sends the frame via do_command on the main event loop.
+    Call stop() to tear down the thread.
+    """
+
+    def __init__(self, led_module, rings_data: list, fps: float, reverse: bool,
+                 pixel_offset: int, main_loop, logger):
+        self._led_module = led_module
+        self._rings = [list(ring) for ring in rings_data]
+        self._fps = fps
+        self._reverse = reverse
+        self._pixel_offset = pixel_offset
+        self._main_loop = main_loop
+        self._logger = logger
+        self._stop_event = threading.Event()
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._thread.start()
+
+    def _advance(self):
+        """Shift each ring by 1 pixel."""
+        for ring in self._rings:
+            if self._reverse:
+                ring.insert(0, ring.pop())
+            else:
+                ring.append(ring.pop(0))
+
+    def _build_frame(self) -> dict:
+        flats = {}
+        for i, ring in enumerate(self._rings):
+            data = list(ring)
+            offset = self._pixel_offset % len(data)
+            data = data[offset:] + data[:offset]
+            flat = []
+            for r, g, b in data:
+                flat.extend([r, g, b])
+            flats[str(i)] = flat
+        return {"command": "frame", "rings": flats}
+
+    def _run(self):
+        interval = 1.0 / self._fps
+        while not self._stop_event.is_set():
+            self._advance()
+            frame = self._build_frame()
+            try:
+                future = asyncio.run_coroutine_threadsafe(
+                    self._led_module.do_command(frame),
+                    self._main_loop,
+                )
+                future.result(timeout=5.0)
+            except Exception as e:
+                self._logger.warning(f"Rotation frame send error: {e}")
+            self._stop_event.wait(interval)
+
+    def update_rings(self, rings_data: list):
+        """Replace ring data (called when album changes)."""
+        for i in range(len(self._rings)):
+            self._rings[i] = list(rings_data[i])
+
+    def stop(self):
+        self._stop_event.set()
+        self._thread.join(timeout=2.0)
+
+
 class SpotifyViz(Camera, EasyResource):
     # To enable debug-level logging, either run viam-server with the --debug option,
     # or configure your resource/machine to display debug logs.
@@ -63,6 +132,16 @@ class SpotifyViz(Camera, EasyResource):
     _loop = None
     _last_image: bytes | None = None
     _last_track_info: str = ""
+
+    # sACN per-pixel mode
+    _sacn_mode: bool = False
+    _pixel_offset: int = 0
+    _strip_length: int = 144
+    _reverse_strip: bool = False
+    _sacn_fps: float = 0.0  # 0 = no rotation animation
+    _sacn_saturation: float = 1.5
+    _sacn_gamma: float = 2.2
+    _animator: RotationAnimator | None = None
 
     def blur_image(self, image: Image.Image, blur_radius: float = 3.0) -> Image.Image:
         return image.filter(ImageFilter.GaussianBlur(radius=blur_radius))
@@ -185,6 +264,118 @@ class SpotifyViz(Camera, EasyResource):
 
         return {"on": True, "seg": segments}
 
+    def _sample_circular_slices(self, image: Image.Image) -> list:
+        """Sample the album image as 3 concentric rings of pie-slice sectors.
+
+        Divides the circular area into 3 rings (outer, middle, inner) and
+        strip_length angular sectors. Returns a list of 3 lists of (R, G, B)
+        tuples — index 0 is the outer ring (universe 1), index 2 is the
+        innermost ring (universe 3).
+        """
+        img = image.copy()
+        sample_size = 150
+        img = img.resize((sample_size, sample_size))
+        size = sample_size
+        pixels = img.load()
+        cx, cy = size / 2, size / 2
+        radius = size / 2
+
+        num_rings = 3
+        sector_angle = 2 * math.pi / self._strip_length
+
+        # totals[ring][sector] = [r, g, b], counts[ring][sector] = int
+        totals = [[[0, 0, 0] for _ in range(self._strip_length)] for _ in range(num_rings)]
+        counts = [[0] * self._strip_length for _ in range(num_rings)]
+
+        for y in range(size):
+            for x in range(size):
+                dx = x - cx
+                dy = y - cy
+                dist = math.sqrt(dx * dx + dy * dy)
+                if dist > radius:
+                    continue
+
+                # Determine which ring: 0=outer, 1=middle, 2=inner
+                ring_frac = dist / radius  # 0.0 (center) to 1.0 (edge)
+                if ring_frac < 1.0 / 3:
+                    ring = 2  # inner
+                elif ring_frac < 2.0 / 3:
+                    ring = 1  # middle
+                else:
+                    ring = 0  # outer
+
+                angle = math.atan2(dy, dx) % (2 * math.pi)
+                sector = int(angle / sector_angle)
+                if sector >= self._strip_length:
+                    sector = self._strip_length - 1
+
+                r, g, b = pixels[x, y][:3]
+                totals[ring][sector][0] += r
+                totals[ring][sector][1] += g
+                totals[ring][sector][2] += b
+                counts[ring][sector] += 1
+
+        result = []
+        for ring in range(num_rings):
+            ring_data = []
+            for i in range(self._strip_length):
+                if counts[ring][i] > 0:
+                    ring_data.append((
+                        totals[ring][i][0] // counts[ring][i],
+                        totals[ring][i][1] // counts[ring][i],
+                        totals[ring][i][2] // counts[ring][i],
+                    ))
+                else:
+                    ring_data.append((0, 0, 0))
+            result.append(ring_data)
+        return result
+
+    def _enhance_pixels(self, rings_data: list, saturation_factor=1.5, gamma=2.2) -> list:
+        """Boost saturation and apply gamma correction to all pixels across all rings."""
+        enhanced = []
+        for ring in rings_data:
+            enhanced_ring = []
+            for r, g, b in ring:
+                h, s, v = colorsys.rgb_to_hsv(r / 255.0, g / 255.0, b / 255.0)
+                s = min(1.0, s * saturation_factor)
+                r2, g2, b2 = colorsys.hsv_to_rgb(h, s, v)
+                # Gamma correction
+                r2 = int(pow(r2, gamma) * 255 + 0.5)
+                g2 = int(pow(g2, gamma) * 255 + 0.5)
+                b2 = int(pow(b2, gamma) * 255 + 0.5)
+                enhanced_ring.append((r2, g2, b2))
+            enhanced.append(enhanced_ring)
+        return enhanced
+
+    def _apply_strip_transform(self, pixel_data: list) -> list:
+        """Apply reverse and offset to a single ring's pixel data."""
+        data = list(pixel_data)
+        if self._reverse_strip:
+            data = list(reversed(data))
+        offset = self._pixel_offset % len(data)
+        data = data[offset:] + data[:offset]
+        return data
+
+    def _build_frame_command(self, rings_data: list) -> dict:
+        """Build a Shape C sACN frame command from 3 rings of pixel data.
+
+        rings_data[0] = outer ring (universe 1)
+        rings_data[1] = middle ring (universe 2)
+        rings_data[2] = inner ring (universe 3)
+        """
+        flats = {}
+        for i, ring in enumerate(rings_data):
+            transformed = self._apply_strip_transform(ring)
+            flat = []
+            for r, g, b in transformed:
+                flat.extend([r, g, b])
+            flats[str(i)] = flat
+
+        return {
+            "command": "frame",
+            "rings": flats,
+        }
+
     async def visualize(self):
         playback = None
 
@@ -231,17 +422,49 @@ class SpotifyViz(Camera, EasyResource):
 
         response = requests.get(album_image_url)
         album_image = Image.open(BytesIO(response.content)).convert("RGB")
-        blurred_image = self.blur_image(album_image)
-        all_colors = self.get_dominant_colors(blurred_image, num_colors=10)
-        dominant_colors = all_colors[:3]
-        led_commands = self.generate_do_command(dominant_colors)
-        self.logger.info(f"Sending LED command: {led_commands}")
 
-        self._last_image = self._render_debug_image(
-            album_image, dominant_colors, all_colors, led_commands,
-        )
+        if self._sacn_mode:
+            rings_data = self._sample_circular_slices(album_image)
+            rings_data = self._enhance_pixels(rings_data, self._sacn_saturation, self._sacn_gamma)
+            self._last_image = self._render_sacn_debug_image(album_image, rings_data)
 
-        await self.led_module.do_command(led_commands)
+            if self._sacn_fps > 0:
+                # Animated rotation: start or update the animator thread
+                if self._animator is not None:
+                    self._animator.update_rings(rings_data)
+                    self.logger.info(f"Updated animator rings for new album")
+                else:
+                    self._animator = RotationAnimator(
+                        led_module=self.led_module,
+                        rings_data=rings_data,
+                        fps=self._sacn_fps,
+                        reverse=self._reverse_strip,
+                        pixel_offset=self._pixel_offset,
+                        main_loop=asyncio.get_event_loop(),
+                        logger=self.logger,
+                    )
+                    self.logger.info(f"Started rotation animator at {self._sacn_fps} fps")
+            else:
+                # Static: send a single frame
+                frame_cmd = self._build_frame_command(rings_data)
+                self.logger.info(f"Sending sACN frame ({self._strip_length} pixels × 3 rings)")
+                try:
+                    await self.led_module.do_command(frame_cmd)
+                except Exception as e:
+                    self.logger.warning(f"Error sending sACN frame: {e}")
+        else:
+            blurred_image = self.blur_image(album_image)
+            all_colors = self.get_dominant_colors(blurred_image, num_colors=10)
+            dominant_colors = all_colors[:3]
+            led_commands = self.generate_do_command(dominant_colors)
+            self.logger.info(f"Sending LED command: {led_commands}")
+            self._last_image = self._render_debug_image(
+                album_image, dominant_colors, all_colors, led_commands,
+            )
+            try:
+                await self.led_module.do_command(led_commands)
+            except Exception as e:
+                self.logger.warning(f"Error sending LED command: {e}")
 
     def _start_visualization(self):
         """Start the visualization scheduler."""
@@ -258,7 +481,10 @@ class SpotifyViz(Camera, EasyResource):
             )
 
     def _stop_visualization(self):
-        """Stop the visualization scheduler."""
+        """Stop the visualization scheduler and rotation animator."""
+        if self._animator is not None:
+            self._animator.stop()
+            self._animator = None
         if self._scheduler is not None:
             self._scheduler.remove_job("visualization_job")
             self._scheduler.shutdown()
@@ -284,6 +510,14 @@ class SpotifyViz(Camera, EasyResource):
             resource.cache_paths = list(config.attributes["cache_paths"])
         else:
             resource.cache_paths = [config.attributes["cache_path"]]
+
+        resource._sacn_mode = bool(config.attributes["sacn_mode"]) if "sacn_mode" in config.attributes else False
+        resource._pixel_offset = int(config.attributes["pixel_offset"]) if "pixel_offset" in config.attributes else 0
+        resource._strip_length = int(config.attributes["strip_length"]) if "strip_length" in config.attributes else 144
+        resource._reverse_strip = bool(config.attributes["reverse_strip"]) if "reverse_strip" in config.attributes else False
+        resource._sacn_fps = float(config.attributes["sacn_fps"]) if "sacn_fps" in config.attributes else 0.0
+        resource._sacn_saturation = float(config.attributes["sacn_saturation"]) if "sacn_saturation" in config.attributes else 1.5
+        resource._sacn_gamma = float(config.attributes["sacn_gamma"]) if "sacn_gamma" in config.attributes else 2.2
 
         resource.spotify_clients = []
         resource.active_client_index = None
@@ -458,6 +692,75 @@ class SpotifyViz(Camera, EasyResource):
 
         if len(all_colors) > 10:
             draw.text((info_x, y), f"  ...+{len(all_colors) - 10} more", fill=(150, 150, 150))
+
+        buf = BytesIO()
+        canvas.save(buf, format="JPEG")
+        return buf.getvalue()
+
+    def _render_sacn_debug_image(self, album_image: Image.Image, rings_data: list) -> bytes:
+        album_size = 300
+        ring_area_size = 300
+        info_width = 200
+        padding = 20
+        total_width = album_size + padding + ring_area_size + padding + info_width
+        total_height = max(album_size, ring_area_size) + 2 * padding
+        canvas = Image.new("RGB", (total_width, total_height), (30, 30, 30))
+        draw = ImageDraw.Draw(canvas)
+
+        # Left: album art
+        resized_album = album_image.resize((album_size, album_size))
+        canvas.paste(resized_album, (0, padding))
+
+        # Track info below album
+        if self._last_track_info:
+            draw.text((4, padding + album_size + 4), self._last_track_info[:50], fill=(200, 200, 200))
+
+        # Center: 3 concentric rings of colored dots
+        ring_cx = album_size + padding + ring_area_size // 2
+        ring_cy = padding + ring_area_size // 2
+        max_radius = ring_area_size // 2 - 15
+        ring_labels = ["outer", "mid", "inner"]
+        ring_radii = [max_radius, max_radius * 2 // 3, max_radius // 3]
+        dot_size = max(2, int(ring_radii[2] * 2 * math.pi / self._strip_length / 2.5))
+
+        for ring_idx, (ring_pixels, ring_r) in enumerate(zip(rings_data, ring_radii)):
+            for i, (r, g, b) in enumerate(ring_pixels):
+                angle = (i / self._strip_length) * 2 * math.pi - math.pi / 2
+                x = ring_cx + ring_r * math.cos(angle)
+                y = ring_cy + ring_r * math.sin(angle)
+                draw.ellipse(
+                    [x - dot_size, y - dot_size, x + dot_size, y + dot_size],
+                    fill=(r, g, b),
+                )
+
+        draw.text((ring_cx - 30, ring_cy - 8), "sACN mode", fill=(200, 200, 200))
+
+        # Right: info panel
+        info_x = album_size + padding + ring_area_size + padding
+        y = padding
+
+        draw.text((info_x, y), "Mode: sACN", fill=(255, 255, 255))
+        y += 22
+        draw.text((info_x, y), f"Pixels: {self._strip_length}", fill=(200, 200, 200))
+        y += 18
+        draw.text((info_x, y), f"Offset: {self._pixel_offset}", fill=(200, 200, 200))
+        y += 18
+        draw.text((info_x, y), "Rings: 3 concentric", fill=(200, 200, 200))
+        y += 30
+
+        # Show sample colors per ring
+        for ring_idx, label in enumerate(ring_labels):
+            draw.text((info_x, y), f"Ring {ring_idx} ({label}):", fill=(255, 255, 255))
+            y += 18
+            ring_pixels = rings_data[ring_idx]
+            step = max(1, len(ring_pixels) // 6)
+            for i in range(0, min(len(ring_pixels), 6 * step), step):
+                color = ring_pixels[i]
+                color_tuple = (color[0], color[1], color[2])
+                draw.rectangle([info_x + 10, y, info_x + 24, y + 12], fill=color_tuple)
+                draw.text((info_x + 30, y), f"[{i}]", fill=(180, 180, 180))
+                y += 16
+            y += 6
 
         buf = BytesIO()
         canvas.save(buf, format="JPEG")

@@ -28,6 +28,12 @@
       "model": "vijayapt:spotify-viz:viz-manager",
       "short_description": "Priority-based visualizer orchestrator with rotation and quiet hours.",
       "markdown_link": "README.md#model-vijayaptspotify-vizviz-manager"
+    },
+    {
+      "api": "rdk:component:camera",
+      "model": "vijayapt:spotify-viz:calibration-viz",
+      "short_description": "Static calibration pattern for LED strip offset alignment.",
+      "markdown_link": "README.md#model-vijayaptspotify-vizcalibration-viz"
     }
   ],
   "applications": null,
