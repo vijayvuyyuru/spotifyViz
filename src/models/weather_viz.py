@@ -285,6 +285,7 @@ class WeatherViz(Camera, EasyResource):
         cmd = command.get("command")
         if cmd == "off":
             self._stop_visualization()
+            self._last_image = None
             return {"status": "success"}
         if cmd == "on":
             self._stop_visualization()

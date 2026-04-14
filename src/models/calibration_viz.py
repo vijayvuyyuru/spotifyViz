@@ -170,7 +170,9 @@ class CalibrationViz(Camera, EasyResource):
         **kwargs,
     ) -> Tuple[Sequence[NamedImage], ResponseMetadata]:
         if self._last_image is None:
-            self._last_image = self._render_debug_image(active=False)
+            if from_dm_from_extra(extra):
+                raise NoCaptureToStoreError()
+            return ([NamedImage("calibration", self._render_debug_image(active=False), CameraMimeType.JPEG)], ResponseMetadata())
         if from_dm_from_extra(extra):
             if self._last_image is self._last_captured_image:
                 raise NoCaptureToStoreError()

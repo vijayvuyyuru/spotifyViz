@@ -631,6 +631,7 @@ class SpotifyViz(Camera, EasyResource):
         if cmd == "off":
             self._stop_visualization()
             self.active_client_index = None
+            self._last_image = None
             return {"status": "success"}
         if cmd == "on":
             self._stop_visualization()

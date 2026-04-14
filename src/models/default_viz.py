@@ -46,7 +46,6 @@ class DefaultViz(Camera, EasyResource):
         resource = super().new(config, dependencies)
         module_name = config.attributes["led_module"]
         resource.led_module = find_dependency(dependencies, module_name, resource.logger)
-        resource._last_image = resource._render_debug_image(active=False)
         resource.logger.info("DefaultViz configured")
         return resource
 
@@ -93,7 +92,7 @@ class DefaultViz(Camera, EasyResource):
             return {"status": "success"}
         if command.get("command") == "off":
             await self.led_module.do_command(off_command)
-            self._last_image = self._render_debug_image(active=False)
+            self._last_image = None
             return {"status": "success"}
         if command.get("command") == "status":
             return {"active": True, "description": "Default animation"}
@@ -108,7 +107,9 @@ class DefaultViz(Camera, EasyResource):
         **kwargs,
     ) -> Tuple[Sequence[NamedImage], ResponseMetadata]:
         if self._last_image is None:
-            self._last_image = self._render_debug_image(active=False)
+            if from_dm_from_extra(extra):
+                raise NoCaptureToStoreError()
+            return ([NamedImage("default-viz", self._render_debug_image(active=False), CameraMimeType.JPEG)], ResponseMetadata())
         if from_dm_from_extra(extra):
             if self._last_image is self._last_captured_image:
                 raise NoCaptureToStoreError()
