@@ -66,6 +66,7 @@ class RotationAnimator:
         self._main_loop = main_loop
         self._logger = logger
         self._stop_event = threading.Event()
+        self._pending_future = None
         self._thread = threading.Thread(target=self._run, daemon=True)
         self._thread.start()
 
@@ -95,12 +96,14 @@ class RotationAnimator:
             self._advance()
             frame = self._build_frame()
             try:
-                future = asyncio.run_coroutine_threadsafe(
+                self._pending_future = asyncio.run_coroutine_threadsafe(
                     self._led_module.do_command(frame),
                     self._main_loop,
                 )
-                future.result(timeout=5.0)
+                self._pending_future.result(timeout=5.0)
+                self._pending_future = None
             except Exception as e:
+                self._pending_future = None
                 self._logger.warning(f"Rotation frame send error: {e}")
             self._stop_event.wait(interval)
 
@@ -111,6 +114,9 @@ class RotationAnimator:
 
     def stop(self):
         self._stop_event.set()
+        # Cancel any in-flight frame command so it doesn't execute after we switch modes
+        if self._pending_future is not None:
+            self._pending_future.cancel()
         self._thread.join(timeout=2.0)
 
 
