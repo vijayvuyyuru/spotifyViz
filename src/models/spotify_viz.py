@@ -31,15 +31,15 @@ from viam.utils import ValueTypes
 try:
     from models.led_commands import (
         off_command, find_dependency,
-        FX_BREATHE, FX_METEOR, FX_RAINBOW, FX_SOLID,
+        FX_BREATHE, FX_FADE, FX_METEOR, FX_RAINBOW, FX_SOLID,
     )
 except ModuleNotFoundError:
     from .led_commands import (
         off_command, find_dependency,
-        FX_BREATHE, FX_METEOR, FX_RAINBOW, FX_SOLID,
+        FX_BREATHE, FX_FADE, FX_METEOR, FX_RAINBOW, FX_SOLID,
     )
 
-FX_NAMES = {FX_SOLID: "Solid", FX_BREATHE: "Breathe", FX_RAINBOW: "Rainbow", FX_METEOR: "Meteor"}
+FX_NAMES = {FX_SOLID: "Solid", FX_BREATHE: "Breathe", FX_FADE: "Fade", FX_RAINBOW: "Rainbow", FX_METEOR: "Meteor"}
 
 
 def _contrast_color(rgb: tuple) -> tuple:
@@ -133,12 +133,12 @@ class SpotifyViz(Camera, EasyResource):
     _last_image: bytes | None = None
     _last_track_info: str = ""
 
-    # sACN per-pixel mode
-    _sacn_mode: bool = False
+    # sACN per-pixel mode — auto-enabled when dominant colors >= threshold
+    _sacn_color_threshold: int = 5
     _pixel_offset: int = 0
     _strip_length: int = 144
     _reverse_strip: bool = False
-    _sacn_fps: float = 0.0  # 0 = no rotation animation
+    _sacn_fps: float = 30.0
     _sacn_saturation: float = 1.5
     _sacn_gamma: float = 2.2
     _animator: RotationAnimator | None = None
@@ -250,7 +250,7 @@ class SpotifyViz(Camera, EasyResource):
             seg = {"id": i, "col": [color], "pal": 0}
 
             if animation_type == "pulse":
-                seg["fx"] = FX_BREATHE
+                seg["fx"] = FX_FADE
                 period = random.randint(5, 15)
                 # Shorter period = faster breathing; map inversely to sx
                 seg["sx"] = max(40, min(255, 260 - (period * 12)))
@@ -428,16 +428,23 @@ class SpotifyViz(Camera, EasyResource):
         response = requests.get(album_image_url)
         album_image = Image.open(BytesIO(response.content)).convert("RGB")
 
-        if self._sacn_mode:
+        # Extract colors to decide which mode to use
+        blurred_image = self.blur_image(album_image)
+        all_colors = self.get_dominant_colors(blurred_image, num_colors=10)
+        use_sacn = len(all_colors) >= self._sacn_color_threshold
+
+        if use_sacn:
+            # Many colors — use sACN per-pixel mode
+            # Stop animator if switching from a different album (will restart below)
+            self.logger.info(f"Using sACN mode ({len(all_colors)} colors >= {self._sacn_color_threshold} threshold)")
             rings_data = self._sample_circular_slices(album_image)
             rings_data = self._enhance_pixels(rings_data, self._sacn_saturation, self._sacn_gamma)
             self._last_image = self._render_sacn_debug_image(album_image, rings_data)
 
             if self._sacn_fps > 0:
-                # Animated rotation: start or update the animator thread
                 if self._animator is not None:
                     self._animator.update_rings(rings_data)
-                    self.logger.info(f"Updated animator rings for new album")
+                    self.logger.info("Updated animator rings for new album")
                 else:
                     self._animator = RotationAnimator(
                         led_module=self.led_module,
@@ -450,7 +457,6 @@ class SpotifyViz(Camera, EasyResource):
                     )
                     self.logger.info(f"Started rotation animator at {self._sacn_fps} fps")
             else:
-                # Static: send a single frame
                 frame_cmd = self._build_frame_command(rings_data)
                 self.logger.info(f"Sending sACN frame ({self._strip_length} pixels × 3 rings)")
                 try:
@@ -458,8 +464,13 @@ class SpotifyViz(Camera, EasyResource):
                 except Exception as e:
                     self.logger.warning(f"Error sending sACN frame: {e}")
         else:
-            blurred_image = self.blur_image(album_image)
-            all_colors = self.get_dominant_colors(blurred_image, num_colors=10)
+            # Few colors — use WLED effect mode. Stop animator if switching.
+            if self._animator is not None:
+                self._animator.stop()
+                self._animator = None
+                self.logger.info("Stopped animator — switching to effect mode")
+
+            self.logger.info(f"Using effect mode ({len(all_colors)} colors < {self._sacn_color_threshold} threshold)")
             dominant_colors = all_colors[:3]
             led_commands = self.generate_do_command(dominant_colors)
             self.logger.info(f"Sending LED command: {led_commands}")
@@ -516,11 +527,11 @@ class SpotifyViz(Camera, EasyResource):
         else:
             resource.cache_paths = [config.attributes["cache_path"]]
 
-        resource._sacn_mode = bool(config.attributes["sacn_mode"]) if "sacn_mode" in config.attributes else False
+        resource._sacn_color_threshold = int(config.attributes["sacn_color_threshold"]) if "sacn_color_threshold" in config.attributes else 5
         resource._pixel_offset = int(config.attributes["pixel_offset"]) if "pixel_offset" in config.attributes else 0
         resource._strip_length = int(config.attributes["strip_length"]) if "strip_length" in config.attributes else 144
         resource._reverse_strip = bool(config.attributes["reverse_strip"]) if "reverse_strip" in config.attributes else False
-        resource._sacn_fps = float(config.attributes["sacn_fps"]) if "sacn_fps" in config.attributes else 0.0
+        resource._sacn_fps = float(config.attributes["sacn_fps"]) if "sacn_fps" in config.attributes else 30.0
         resource._sacn_saturation = float(config.attributes["sacn_saturation"]) if "sacn_saturation" in config.attributes else 1.5
         resource._sacn_gamma = float(config.attributes["sacn_gamma"]) if "sacn_gamma" in config.attributes else 2.2
 

@@ -6,6 +6,7 @@ to POST /json/state on the ESP32.
 WLED effect IDs used:
   0  = Solid
   2  = Breathe (pulse)
+  12 = Fade
   9  = Rainbow
   76 = Meteor (comet with decaying trail)
 
@@ -18,6 +19,7 @@ Palette IDs:
 
 FX_SOLID = 0
 FX_BREATHE = 2
+FX_FADE = 12
 FX_RAINBOW = 9
 FX_METEOR = 76
 
