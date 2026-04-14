@@ -26,7 +26,8 @@ from viam.resource.types import Model, ModelFamily
 from viam.components.camera import Camera
 from viam.components.generic import Generic as GenericComponent
 from viam.media.video import NamedImage, CameraMimeType
-from viam.utils import ValueTypes
+from viam.errors import NoCaptureToStoreError
+from viam.utils import ValueTypes, from_dm_from_extra
 
 try:
     from models.led_commands import (
@@ -146,6 +147,7 @@ class SpotifyViz(Camera, EasyResource):
     _visualization_interval = 5.0
     _loop = None
     _last_image: bytes | None = None
+    _last_captured_image: bytes | None = None  # tracks what was last returned for data capture
     _last_track_info: str = ""
 
     # sACN per-pixel mode — auto-enabled when dominant colors >= threshold
@@ -807,12 +809,18 @@ class SpotifyViz(Camera, EasyResource):
         **kwargs,
     ) -> Tuple[Sequence[NamedImage], ResponseMetadata]:
         if self._last_image is None:
+            if from_dm_from_extra(extra):
+                raise NoCaptureToStoreError()
             placeholder = Image.new("RGB", (300, 100), (30, 30, 30))
             draw = ImageDraw.Draw(placeholder)
             draw.text((10, 40), "No playback yet", fill=(255, 255, 255))
             buf = BytesIO()
             placeholder.save(buf, format="JPEG")
             return ([NamedImage("spotify-viz", buf.getvalue(), CameraMimeType.JPEG)], ResponseMetadata())
+        if from_dm_from_extra(extra):
+            if self._last_image is self._last_captured_image:
+                raise NoCaptureToStoreError()
+            self._last_captured_image = self._last_image
         return ([NamedImage("spotify-viz", self._last_image, CameraMimeType.JPEG)], ResponseMetadata())
 
     async def get_point_cloud(self, *, extra=None, timeout=None, **kwargs):

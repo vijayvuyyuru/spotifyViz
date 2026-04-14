@@ -26,7 +26,9 @@ from viam.resource.easy_resource import EasyResource
 from viam.resource.types import Model, ModelFamily
 from viam.components.camera import Camera
 from viam.components.generic import Generic as GenericComponent
+from viam.errors import NoCaptureToStoreError
 from viam.media.video import NamedImage, CameraMimeType
+from viam.utils import from_dm_from_extra
 from viam.utils import ValueTypes
 
 try:
@@ -67,6 +69,7 @@ class CalibrationViz(Camera, EasyResource):
     _pixel_offset: int = 0
     _reverse_strip: bool = False
     _last_image: bytes | None = None
+    _last_captured_image: bytes | None = None
     _active: bool = False
 
     @classmethod
@@ -168,6 +171,10 @@ class CalibrationViz(Camera, EasyResource):
     ) -> Tuple[Sequence[NamedImage], ResponseMetadata]:
         if self._last_image is None:
             self._last_image = self._render_debug_image(active=False)
+        if from_dm_from_extra(extra):
+            if self._last_image is self._last_captured_image:
+                raise NoCaptureToStoreError()
+            self._last_captured_image = self._last_image
         return ([NamedImage("calibration", self._last_image, CameraMimeType.JPEG)], ResponseMetadata())
 
     async def get_point_cloud(self, *, extra=None, timeout=None, **kwargs):
