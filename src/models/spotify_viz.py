@@ -53,7 +53,10 @@ class RotationAnimator:
 
     Each tick shifts all 3 rings forward (or backward if reverse=True) by 1 pixel,
     then sends the frame via do_command on the main event loop.
-    Call stop() to tear down the thread.
+
+    Uses a `stopped` flag checked at coroutine execution time (on the main event loop)
+    to prevent stale frames from executing after stop() is called. Since visualize()
+    also runs on the main event loop, the flag check and effect commands are serialized.
     """
 
     def __init__(self, led_module, rings_data: list, fps: float, reverse: bool,
@@ -66,7 +69,7 @@ class RotationAnimator:
         self._main_loop = main_loop
         self._logger = logger
         self._stop_event = threading.Event()
-        self._pending_future = None
+        self._stopped = False  # checked on the main event loop at execution time
         self._thread = threading.Thread(target=self._run, daemon=True)
         self._thread.start()
 
@@ -90,21 +93,27 @@ class RotationAnimator:
             flats[str(i)] = flat
         return {"command": "frame", "rings": flats}
 
+    async def _guarded_send(self, frame):
+        """Send a frame only if the animator hasn't been stopped.
+        Runs on the main event loop, so this check is serialized with visualize()."""
+        if self._stopped:
+            return
+        await self._led_module.do_command(frame)
+
     def _run(self):
         interval = 1.0 / self._fps
         while not self._stop_event.is_set():
             self._advance()
             frame = self._build_frame()
             try:
-                self._pending_future = asyncio.run_coroutine_threadsafe(
-                    self._led_module.do_command(frame),
+                future = asyncio.run_coroutine_threadsafe(
+                    self._guarded_send(frame),
                     self._main_loop,
                 )
-                self._pending_future.result(timeout=5.0)
-                self._pending_future = None
+                future.result(timeout=5.0)
             except Exception as e:
-                self._pending_future = None
-                self._logger.warning(f"Rotation frame send error: {e}")
+                if not self._stopped:
+                    self._logger.warning(f"Rotation frame send error: {e}")
             self._stop_event.wait(interval)
 
     def update_rings(self, rings_data: list):
@@ -113,10 +122,10 @@ class RotationAnimator:
             self._rings[i] = list(rings_data[i])
 
     def stop(self):
+        # Set stopped flag FIRST — any pending coroutine on the main event loop
+        # will see this before executing, since visualize() runs on the same loop.
+        self._stopped = True
         self._stop_event.set()
-        # Cancel any in-flight frame command so it doesn't execute after we switch modes
-        if self._pending_future is not None:
-            self._pending_future.cancel()
         self._thread.join(timeout=2.0)
 
 
