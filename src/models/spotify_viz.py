@@ -331,7 +331,7 @@ class SpotifyViz(Camera, EasyResource):
             segments.append({
                 "id": i,
                 "fx": FX_CHASE,
-                "col": [color],
+                "col": [color, [0, 0, 0], [0, 0, 0]],
                 "pal": 0,
                 "sx": sx,
                 "ix": ix,
