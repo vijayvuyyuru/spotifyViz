@@ -8,7 +8,9 @@ WLED effect IDs used:
   2  = Breathe (pulse)
   12 = Fade
   9  = Rainbow
+  28 = Chase (params: sx=speed, ix=width, col=3 colors)
   76 = Meteor (comet with decaying trail)
+  110 = Flow (params: sx=speed, ix=zones)
 
 Palette IDs:
   11 = Rainbow
@@ -21,7 +23,9 @@ FX_SOLID = 0
 FX_BREATHE = 2
 FX_FADE = 12
 FX_RAINBOW = 9
+FX_CHASE = 28
 FX_METEOR = 76
+FX_FLOW = 110
 
 PAL_RAINBOW = 11
 
@@ -39,11 +43,11 @@ def find_dependency(dependencies, name, logger=None):
 
 off_command = {"command": "off"}
 
-rainbow_comet_command = {
+rainbow_flow_command = {
     "on": True,
     "seg": [
-        {"id": 0, "fx": FX_METEOR, "pal": PAL_RAINBOW, "sx": 128, "ix": 255},
-        {"id": 1, "fx": FX_METEOR, "pal": PAL_RAINBOW, "sx": 128, "ix": 255},
-        {"id": 2, "fx": FX_RAINBOW, "sx": 128},
+        {"id": 0, "fx": FX_FLOW, "pal": PAL_RAINBOW, "sx": 149, "ix": 138},
+        {"id": 1, "fx": FX_FLOW, "pal": PAL_RAINBOW, "sx": 149, "ix": 138},
+        {"id": 2, "fx": FX_FLOW, "pal": PAL_RAINBOW, "sx": 149, "ix": 138},
     ],
 }

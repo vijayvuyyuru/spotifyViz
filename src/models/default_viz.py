@@ -18,16 +18,16 @@ from viam.utils import ValueTypes, from_dm_from_extra
 
 try:
     from models.led_commands import (
-        off_command, rainbow_comet_command, find_dependency,
-        FX_METEOR, FX_RAINBOW, FX_SOLID, FX_BREATHE, PAL_RAINBOW,
+        off_command, rainbow_flow_command, find_dependency,
+        FX_FLOW, FX_RAINBOW, FX_SOLID, PAL_RAINBOW,
     )
 except ModuleNotFoundError:
     from .led_commands import (
-        off_command, rainbow_comet_command, find_dependency,
-        FX_METEOR, FX_RAINBOW, FX_SOLID, FX_BREATHE, PAL_RAINBOW,
+        off_command, rainbow_flow_command, find_dependency,
+        FX_FLOW, FX_RAINBOW, FX_SOLID, PAL_RAINBOW,
     )
 
-FX_NAMES = {FX_SOLID: "Solid", FX_BREATHE: "Breathe", FX_RAINBOW: "Rainbow", FX_METEOR: "Meteor"}
+FX_NAMES = {FX_SOLID: "Solid", FX_RAINBOW: "Rainbow", FX_FLOW: "Flow"}
 
 
 class DefaultViz(Camera, EasyResource):
@@ -61,12 +61,12 @@ class DefaultViz(Camera, EasyResource):
         draw = ImageDraw.Draw(canvas)
 
         draw.text((20, 15), "Default Viz", fill=(255, 255, 255))
-        status = "ON — Rainbow Comet" if active else "OFF"
+        status = "ON — Rainbow Flow" if active else "OFF"
         draw.text((20, 40), f"Status: {status}", fill=(180, 255, 180) if active else (255, 150, 150))
 
         if active:
             y = 70
-            for seg in rainbow_comet_command.get("seg", []):
+            for seg in rainbow_flow_command.get("seg", []):
                 fx_name = FX_NAMES.get(seg.get("fx", -1), f"fx={seg.get('fx')}")
                 sx = seg.get("sx", "?")
                 ix = seg.get("ix", "?")
@@ -87,7 +87,7 @@ class DefaultViz(Camera, EasyResource):
         **kwargs,
     ) -> Mapping[str, ValueTypes]:
         if command.get("command") == "on":
-            await self.led_module.do_command(rainbow_comet_command)
+            await self.led_module.do_command(rainbow_flow_command)
             self._last_image = self._render_debug_image(active=True)
             return {"status": "success"}
         if command.get("command") == "off":

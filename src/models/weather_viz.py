@@ -2,6 +2,7 @@ from typing import Any, ClassVar, Dict, Mapping, Optional, Sequence, Tuple
 import asyncio
 from datetime import datetime
 from io import BytesIO
+import threading
 
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.triggers.interval import IntervalTrigger
@@ -23,8 +24,10 @@ from viam.utils import ValueTypes, from_dm_from_extra
 
 try:
     from models.led_commands import off_command, find_dependency, FX_SOLID, FX_BREATHE
+    from models.spotify_viz import ColorCycleAnimator
 except ModuleNotFoundError:
     from .led_commands import off_command, find_dependency, FX_SOLID, FX_BREATHE
+    from .spotify_viz import ColorCycleAnimator
 
 FX_NAMES = {FX_SOLID: "Solid", FX_BREATHE: "Breathe"}
 
@@ -43,6 +46,10 @@ class WeatherViz(Camera, EasyResource):
     _loop = None
     _last_image: bytes | None = None
     _last_captured_image: bytes | None = None
+    _color_cycle_steps: int = 40
+    _color_cycle_time: float = 1.0
+    _strip_length: int = 144
+    _animator: ColorCycleAnimator | None = None
 
     # ── Color palette ─────────────────────────────────────────────────
     COLOR_SUNNY: ClassVar[list] = [255, 220, 50]
@@ -92,19 +99,16 @@ class WeatherViz(Camera, EasyResource):
 
     # ── Animation generation ──────────────────────────────────────────
 
-    def _generate_animation(self, readings: dict) -> dict:
+    def _get_weather_colors(self, readings: dict) -> list:
+        """Return [outer, mid, inner] colors based on weather condition and temperature."""
         code = int(readings.get("code", 0))
         category = self._classify_weather(code)
         hot = self._is_hot(readings)
 
         if category == "thunder":
-            outer = self.COLOR_THUNDER
-            mid = self.COLOR_COLD_MID
-            inner = self.COLOR_THUNDER_INNER
+            return [self.COLOR_THUNDER, self.COLOR_COLD_MID, self.COLOR_THUNDER_INNER]
         elif category == "default":
-            outer = self.COLOR_DEFAULT
-            mid = self.COLOR_HOT_MID
-            inner = self.COLOR_HOT_INNER
+            return [self.COLOR_DEFAULT, self.COLOR_HOT_MID, self.COLOR_HOT_INNER]
         else:
             outer_map = {
                 "sunny": self.COLOR_SUNNY,
@@ -114,23 +118,13 @@ class WeatherViz(Camera, EasyResource):
             inner = self.COLOR_HOT_INNER if hot else self.COLOR_COLD_INNER
 
             if category == "cloudy":
-                return {"on": True, "seg": [
-                    {"id": 0, "fx": FX_SOLID, "col": [[0, 0, 0]]},
-                    {"id": 1, "fx": FX_BREATHE, "col": [mid], "sx": 116, "ix": 255},
-                    {"id": 2, "fx": FX_BREATHE, "col": [inner], "sx": 164, "ix": 255},
-                ]}
+                return [[0, 0, 0], mid, inner]
 
-            outer = outer_map[category]
-
-        return {"on": True, "seg": [
-            {"id": 0, "fx": FX_BREATHE, "col": [outer], "sx": 140, "ix": 255},
-            {"id": 1, "fx": FX_BREATHE, "col": [mid], "sx": 116, "ix": 255},
-            {"id": 2, "fx": FX_BREATHE, "col": [inner], "sx": 164, "ix": 255},
-        ]}
+            return [outer_map[category], mid, inner]
 
     # ── Debug image ──────────────────────────────────────────────────
 
-    def _render_debug_image(self, readings: dict, led_command: dict) -> bytes:
+    def _render_debug_image(self, readings: dict, colors: list) -> bytes:
         width, height = 500, 300
         canvas = Image.new("RGB", (width, height), (30, 30, 30))
         draw = ImageDraw.Draw(canvas)
@@ -143,27 +137,23 @@ class WeatherViz(Camera, EasyResource):
 
         # Header
         y = 15
-        draw.text((20, y), "Weather Viz", fill=(255, 255, 255))
+        draw.text((20, y), "Weather Viz — Color Cycle", fill=(255, 255, 255))
         y += 25
         draw.text((20, y), f"{condition} (code {code})", fill=(200, 200, 200))
         y += 20
         draw.text((20, y), f"Category: {category}  |  Temp: {temp}F ({'hot' if hot else 'cold'})", fill=(200, 200, 200))
+        y += 18
+        draw.text((20, y), f"Steps: {self._color_cycle_steps}  |  Time: {self._color_cycle_time}s", fill=(200, 200, 200))
         y += 30
 
         # Color swatches for the 3 rings
-        segments = led_command.get("seg", [])
         ring_labels = ["Outer (weather)", "Mid (temp)", "Inner (temp)"]
-        for i, seg in enumerate(segments):
-            col = seg.get("col", [[0, 0, 0]])[0]
-            color_tuple = tuple(int(c) for c in col)
-            fx_name = FX_NAMES.get(seg.get("fx", -1), f"fx={seg.get('fx')}")
-            sx = seg.get("sx", "?")
-            ix = seg.get("ix", "?")
-
+        for i, color in enumerate(colors):
+            color_tuple = tuple(int(c) for c in color)
             draw.rectangle([20, y, 50, y + 30], fill=color_tuple)
             label = ring_labels[i] if i < len(ring_labels) else f"Ring {i}"
             draw.text((60, y + 2), f"Seg {i} — {label}", fill=(255, 255, 255))
-            draw.text((60, y + 16), f"{fx_name} sx={sx} ix={ix} col={list(col)}", fill=(180, 180, 180))
+            draw.text((60, y + 16), f"col={list(color)}", fill=(180, 180, 180))
             y += 40
 
         # Raw readings
@@ -197,6 +187,9 @@ class WeatherViz(Camera, EasyResource):
             )
 
     def _stop_visualization(self):
+        if self._animator is not None:
+            self._animator.stop()
+            self._animator = None
         if self._scheduler is not None:
             self._scheduler.remove_job("weather_viz_job")
             self._scheduler.shutdown()
@@ -218,9 +211,23 @@ class WeatherViz(Camera, EasyResource):
             if cache_key == self._last_cache_key:
                 return
 
-            led_command = self._generate_animation(readings)
-            self._last_image = self._render_debug_image(readings, led_command)
-            await self.led_module.do_command(led_command)
+            colors = self._get_weather_colors(readings)
+            self._last_image = self._render_debug_image(readings, colors)
+
+            if self._animator is not None:
+                self._animator.update_colors(colors)
+                self.logger.info("Updated color cycle colors for new weather")
+            else:
+                self._animator = ColorCycleAnimator(
+                    led_module=self.led_module,
+                    colors=colors,
+                    steps=self._color_cycle_steps,
+                    transition_time=self._color_cycle_time,
+                    strip_length=self._strip_length,
+                    main_loop=asyncio.get_event_loop(),
+                    logger=self.logger,
+                )
+                self.logger.info(f"Started weather color cycle ({self._color_cycle_steps} steps, {self._color_cycle_time}s)")
 
             self._last_cache_key = cache_key
             condition = readings.get("condition", "Unknown")
@@ -252,6 +259,10 @@ class WeatherViz(Camera, EasyResource):
 
         resource._last_readings = None
         resource._last_cache_key = None
+        resource._animator = None
+        resource._color_cycle_steps = int(config.attributes["color_cycle_steps"]) if "color_cycle_steps" in config.attributes else 40
+        resource._color_cycle_time = float(config.attributes["color_cycle_time"]) if "color_cycle_time" in config.attributes else 1.0
+        resource._strip_length = int(config.attributes["strip_length"]) if "strip_length" in config.attributes else 144
 
         resource.logger.info("WeatherViz configured")
         return resource
