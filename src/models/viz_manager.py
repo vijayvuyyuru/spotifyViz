@@ -134,8 +134,7 @@ class VizManager(Generic, EasyResource):
         return None
 
     async def _switch_to(self, new_name: str, new_service):
-        """Switch active program: turn off old first, then turn on new."""
-        # Turn off the old program first so sACN is torn down before new commands arrive
+        """Switch active program: stop old, then start new. No LED off command between."""
         if self.current_program and self.current_program != new_name:
             old_service = self._find_service(self.current_program)
             if old_service:
@@ -143,13 +142,8 @@ class VizManager(Generic, EasyResource):
                     await old_service.do_command({"command": "off"})
                 except Exception as e:
                     self.logger.warning(f"Error turning off {self.current_program}: {e}")
-            # Send off to LED module to ensure clean state
-            try:
-                await self.led_module.do_command(off_command)
-            except Exception as e:
-                self.logger.warning(f"Error sending off to LED module: {e}")
 
-        # Turn on the new program
+        # Start the new program immediately — it will send its own LED command
         try:
             await new_service.do_command({"command": "on"})
         except Exception as e:

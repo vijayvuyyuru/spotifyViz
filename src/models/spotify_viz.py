@@ -103,9 +103,16 @@ class RotationAnimator:
 
     def _run(self):
         interval = 1.0 / self._fps
+        frame_count = 0
         while not self._stop_event.is_set():
+            tick_start = time.monotonic()
+
+            build_start = time.monotonic()
             self._advance()
             frame = self._build_frame()
+            build_dur = time.monotonic() - build_start
+
+            send_start = time.monotonic()
             try:
                 future = asyncio.run_coroutine_threadsafe(
                     self._guarded_send(frame),
@@ -115,6 +122,15 @@ class RotationAnimator:
             except Exception as e:
                 if not self._stopped:
                     self._logger.warning(f"Rotation frame send error: {e}")
+            send_dur = time.monotonic() - send_start
+
+            total_dur = time.monotonic() - tick_start
+            frame_count += 1
+            # Parseable format: FRAME_TIMING,type,frame,build_ms,send_ms,total_ms,target_ms
+            self._logger.debug(
+                f"FRAME_TIMING,rotation,{frame_count},{build_dur*1000:.2f},{send_dur*1000:.2f},{total_dur*1000:.2f},{interval*1000:.2f}"
+            )
+
             self._stop_event.wait(interval)
 
     def update_rings(self, rings_data: list):
@@ -172,10 +188,14 @@ class ColorCycleAnimator:
         sleep_time = self._transition_time / self._steps
         offset = 0
 
+        frame_count = 0
         while not self._stop_event.is_set():
             for step in range(self._steps):
                 if self._stop_event.is_set():
                     return
+                tick_start = time.monotonic()
+
+                build_start = time.monotonic()
                 t = step / self._steps
                 rings = {}
                 for ring in range(3):
@@ -185,8 +205,10 @@ class ColorCycleAnimator:
                         self._colors[idx], self._colors[next_idx], t
                     )
                     rings[str(ring)] = self._make_solid_ring(color)
-
                 frame = {"command": "frame", "rings": rings}
+                build_dur = time.monotonic() - build_start
+
+                send_start = time.monotonic()
                 try:
                     future = asyncio.run_coroutine_threadsafe(
                         self._guarded_send(frame),
@@ -196,6 +218,13 @@ class ColorCycleAnimator:
                 except Exception as e:
                     if not self._stopped:
                         self._logger.warning(f"Color cycle send error: {e}")
+                send_dur = time.monotonic() - send_start
+
+                total_dur = time.monotonic() - tick_start
+                frame_count += 1
+                self._logger.debug(
+                    f"FRAME_TIMING,color_cycle,{frame_count},{build_dur*1000:.2f},{send_dur*1000:.2f},{total_dur*1000:.2f},{sleep_time*1000:.2f}"
+                )
 
                 self._stop_event.wait(sleep_time)
             offset = (offset + 1) % num_colors
@@ -317,6 +346,19 @@ class SpotifyViz(Camera, EasyResource):
                     break
 
         return dominant_colors
+
+    def get_raw_palette(self, pil_img: Image.Image, palette_size=32):
+        """Return the full k-means palette sorted by frequency, before any filtering."""
+        img = pil_img.copy()
+        img.thumbnail((100, 100))
+        paletted = img.convert("P", palette=Image.ADAPTIVE, colors=palette_size)
+        palette = paletted.getpalette()
+        color_counts = sorted(paletted.getcolors(), reverse=True)
+        raw = []
+        for count, palette_index in color_counts:
+            color = palette[palette_index * 3 : palette_index * 3 + 3]
+            raw.append((color, count))
+        return raw
 
     def generate_do_command(self, dominant_colors: list):
         """Generate a Chase effect command — one color per ring."""
@@ -505,6 +547,7 @@ class SpotifyViz(Camera, EasyResource):
 
         # Extract colors to decide which mode to use
         blurred_image = self.blur_image(album_image)
+        raw_palette = self.get_raw_palette(blurred_image)
         all_colors = self.get_dominant_colors(blurred_image, num_colors=10)
         use_sacn = len(all_colors) >= self._sacn_color_threshold
 
@@ -519,7 +562,7 @@ class SpotifyViz(Camera, EasyResource):
             self.logger.info(f"Using pixel rotation mode ({len(all_colors)} colors >= {self._sacn_color_threshold} threshold)")
             rings_data = self._sample_circular_slices(album_image)
             rings_data = self._enhance_pixels(rings_data, self._sacn_saturation, self._sacn_gamma)
-            self._last_image = self._render_sacn_debug_image(album_image, rings_data)
+            self._last_image = self._render_sacn_debug_image(album_image, rings_data, raw_palette)
 
             if self._animator is not None and isinstance(self._animator, RotationAnimator):
                 self._animator.update_rings(rings_data)
@@ -551,7 +594,7 @@ class SpotifyViz(Camera, EasyResource):
                     dominant_colors.append(dominant_colors[0] if dominant_colors else [255, 255, 255])
 
                 self.logger.info(f"Using color cycle mode ({len(all_colors)} colors, {self._color_cycle_steps} steps, {self._color_cycle_time}s)")
-                self._last_image = self._render_color_cycle_debug_image(album_image, dominant_colors, all_colors)
+                self._last_image = self._render_color_cycle_debug_image(album_image, dominant_colors, all_colors, raw_palette)
 
                 if self._animator is not None and isinstance(self._animator, ColorCycleAnimator):
                     self._animator.update_colors(dominant_colors)
@@ -579,7 +622,7 @@ class SpotifyViz(Camera, EasyResource):
                 led_commands = self.generate_do_command(dominant_colors)
                 self.logger.info(f"Sending LED command: {led_commands}")
                 self._last_image = self._render_debug_image(
-                    album_image, dominant_colors, all_colors, led_commands,
+                    album_image, dominant_colors, all_colors, led_commands, raw_palette,
                 )
                 try:
                     await self.led_module.do_command(led_commands)
@@ -752,9 +795,24 @@ class SpotifyViz(Camera, EasyResource):
                 self.logger.warning(f"Error checking playback status: {e}")
         return {"active": False, "description": "No playback"}
 
+    @staticmethod
+    def _draw_raw_palette(draw, raw_palette: list, x: int, y: int, max_entries: int = 32) -> int:
+        """Draw the raw k-means palette with pixel counts. Returns the y position after drawing."""
+        draw.text((x, y), f"Raw palette ({len(raw_palette)} entries):", fill=(255, 255, 255))
+        y += 18
+        for i, (color, count) in enumerate(raw_palette[:max_entries]):
+            color_tuple = tuple(int(c) for c in color)
+            draw.rectangle([x, y, x + 12, y + 12], fill=color_tuple)
+            draw.text((x + 18, y), f"[{color[0]:3d},{color[1]:3d},{color[2]:3d}] n={count}", fill=(180, 180, 180))
+            y += 15
+        if len(raw_palette) > max_entries:
+            draw.text((x, y), f"  ...+{len(raw_palette) - max_entries} more", fill=(150, 150, 150))
+            y += 15
+        return y
+
     def _render_debug_image(
         self, album_image: Image.Image, dominant_colors: list,
-        all_colors: list, led_commands: dict,
+        all_colors: list, led_commands: dict, raw_palette: list = None,
     ) -> bytes:
         segments = led_commands.get("seg", [])
 
@@ -762,8 +820,9 @@ class SpotifyViz(Camera, EasyResource):
         swatch_area_size = 300
         info_width = 300
         padding = 20
+        palette_height = 520 if raw_palette else 0
         total_width = album_size + padding + swatch_area_size + padding + info_width
-        total_height = max(album_size, swatch_area_size) + 2 * padding
+        total_height = max(album_size, swatch_area_size) + 2 * padding + palette_height
         canvas = Image.new("RGB", (total_width, total_height), (30, 30, 30))
         draw = ImageDraw.Draw(canvas)
 
@@ -817,17 +876,22 @@ class SpotifyViz(Camera, EasyResource):
         if len(all_colors) > 10:
             draw.text((info_x, y), f"  ...+{len(all_colors) - 10} more", fill=(150, 150, 150))
 
+        if raw_palette:
+            palette_y = max(album_size, swatch_area_size) + 2 * padding
+            self._draw_raw_palette(draw, raw_palette, padding, palette_y)
+
         buf = BytesIO()
         canvas.save(buf, format="JPEG")
         return buf.getvalue()
 
-    def _render_color_cycle_debug_image(self, album_image: Image.Image, cycle_colors: list, all_colors: list) -> bytes:
+    def _render_color_cycle_debug_image(self, album_image: Image.Image, cycle_colors: list, all_colors: list, raw_palette: list = None) -> bytes:
         album_size = 300
         swatch_area_size = 300
         info_width = 300
         padding = 20
+        palette_height = 520 if raw_palette else 0
         total_width = album_size + padding + swatch_area_size + padding + info_width
-        total_height = max(album_size, swatch_area_size) + 2 * padding
+        total_height = max(album_size, swatch_area_size) + 2 * padding + palette_height
         canvas = Image.new("RGB", (total_width, total_height), (30, 30, 30))
         draw = ImageDraw.Draw(canvas)
 
@@ -887,17 +951,22 @@ class SpotifyViz(Camera, EasyResource):
             draw.text((info_x + 20, y), f"[{color[0]}, {color[1]}, {color[2]}]", fill=(200, 200, 200))
             y += 18
 
+        if raw_palette:
+            palette_y = max(album_size, swatch_area_size) + 2 * padding
+            self._draw_raw_palette(draw, raw_palette, padding, palette_y)
+
         buf = BytesIO()
         canvas.save(buf, format="JPEG")
         return buf.getvalue()
 
-    def _render_sacn_debug_image(self, album_image: Image.Image, rings_data: list) -> bytes:
+    def _render_sacn_debug_image(self, album_image: Image.Image, rings_data: list, raw_palette: list = None) -> bytes:
         album_size = 300
         ring_area_size = 300
         info_width = 200
         padding = 20
+        palette_height = 520 if raw_palette else 0
         total_width = album_size + padding + ring_area_size + padding + info_width
-        total_height = max(album_size, ring_area_size) + 2 * padding
+        total_height = max(album_size, ring_area_size) + 2 * padding + palette_height
         canvas = Image.new("RGB", (total_width, total_height), (30, 30, 30))
         draw = ImageDraw.Draw(canvas)
 
@@ -955,6 +1024,10 @@ class SpotifyViz(Camera, EasyResource):
                 draw.text((info_x + 30, y), f"[{i}]", fill=(180, 180, 180))
                 y += 16
             y += 6
+
+        if raw_palette:
+            palette_y = max(album_size, ring_area_size) + 2 * padding
+            self._draw_raw_palette(draw, raw_palette, padding, palette_y)
 
         buf = BytesIO()
         canvas.save(buf, format="JPEG")
