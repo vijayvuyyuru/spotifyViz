@@ -9,6 +9,7 @@ import spotipy
 from spotipy.oauth2 import SpotifyOAuth
 from PIL import Image, ImageDraw, ImageFilter
 
+import asyncio
 import colorsys
 import math
 import random
@@ -50,18 +51,9 @@ def _contrast_color(rgb: tuple) -> tuple:
 
 
 class RotationAnimator:
-    """Runs a background thread that rotates sACN ring data by 1 LED per tick.
+    """Rotates sACN ring data by 1 LED per tick via do_command to the WLED Go module."""
 
-    Each tick shifts all 3 rings forward (or backward if reverse=True) by 1 pixel,
-    then sends the frame via do_command on the main event loop.
-
-    Uses a `stopped` flag checked at coroutine execution time (on the main event loop)
-    to prevent stale frames from executing after stop() is called. Since visualize()
-    also runs on the main event loop, the flag check and effect commands are serialized.
-    """
-
-    def __init__(self, led_module, rings_data: list, fps: float, reverse: bool,
-                 pixel_offset: int, main_loop, logger):
+    def __init__(self, led_module, rings_data, fps, reverse, pixel_offset, main_loop, logger):
         self._led_module = led_module
         self._rings = [list(ring) for ring in rings_data]
         self._fps = fps
@@ -70,19 +62,18 @@ class RotationAnimator:
         self._main_loop = main_loop
         self._logger = logger
         self._stop_event = threading.Event()
-        self._stopped = False  # checked on the main event loop at execution time
+        self._stopped = False
         self._thread = threading.Thread(target=self._run, daemon=True)
         self._thread.start()
 
     def _advance(self):
-        """Shift each ring by 1 pixel."""
         for ring in self._rings:
             if self._reverse:
                 ring.insert(0, ring.pop())
             else:
                 ring.append(ring.pop(0))
 
-    def _build_frame(self) -> dict:
+    def _build_frame(self):
         flats = {}
         for i, ring in enumerate(self._rings):
             data = list(ring)
@@ -95,67 +86,39 @@ class RotationAnimator:
         return {"command": "frame", "rings": flats}
 
     async def _guarded_send(self, frame):
-        """Send a frame only if the animator hasn't been stopped.
-        Runs on the main event loop, so this check is serialized with visualize()."""
         if self._stopped:
             return
         await self._led_module.do_command(frame)
 
     def _run(self):
         interval = 1.0 / self._fps
-        frame_count = 0
         while not self._stop_event.is_set():
-            tick_start = time.monotonic()
-
-            build_start = time.monotonic()
             self._advance()
             frame = self._build_frame()
-            build_dur = time.monotonic() - build_start
-
-            send_start = time.monotonic()
             try:
                 future = asyncio.run_coroutine_threadsafe(
-                    self._guarded_send(frame),
-                    self._main_loop,
+                    self._guarded_send(frame), self._main_loop,
                 )
                 future.result(timeout=5.0)
             except Exception as e:
                 if not self._stopped:
                     self._logger.warning(f"Rotation frame send error: {e}")
-            send_dur = time.monotonic() - send_start
-
-            total_dur = time.monotonic() - tick_start
-            frame_count += 1
-            # Parseable format: FRAME_TIMING,type,frame,build_ms,send_ms,total_ms,target_ms
-            self._logger.debug(
-                f"FRAME_TIMING,rotation,{frame_count},{build_dur*1000:.2f},{send_dur*1000:.2f},{total_dur*1000:.2f},{interval*1000:.2f}"
-            )
-
             self._stop_event.wait(interval)
 
-    def update_rings(self, rings_data: list):
-        """Replace ring data (called when album changes)."""
+    def update_rings(self, rings_data):
         for i in range(len(self._rings)):
             self._rings[i] = list(rings_data[i])
 
     def stop(self):
-        # Set stopped flag FIRST — any pending coroutine on the main event loop
-        # will see this before executing, since visualize() runs on the same loop.
         self._stopped = True
         self._stop_event.set()
         self._thread.join(timeout=2.0)
 
 
 class ColorCycleAnimator:
-    """Cycles dominant colors across 3 rings via sACN frames.
+    """Cycles dominant colors across 3 rings via sACN frame commands to the WLED Go module."""
 
-    Each ring is offset by one position in the color list. Colors smoothly
-    interpolate over configurable steps and transition time. Uses the same
-    guarded send pattern as RotationAnimator for safe shutdown.
-    """
-
-    def __init__(self, led_module, colors: list, steps: int, transition_time: float,
-                 strip_length: int, main_loop, logger):
+    def __init__(self, led_module, colors, steps, transition_time, strip_length, main_loop, logger):
         self._led_module = led_module
         self._colors = list(colors)
         self._steps = steps
@@ -173,10 +136,7 @@ class ColorCycleAnimator:
         return [int(c1[i] + (c2[i] - c1[i]) * t) for i in range(3)]
 
     def _make_solid_ring(self, color):
-        flat = []
-        for _ in range(self._strip_length):
-            flat.extend(color)
-        return flat
+        return [v for _ in range(self._strip_length) for v in color]
 
     async def _guarded_send(self, frame):
         if self._stopped:
@@ -188,48 +148,30 @@ class ColorCycleAnimator:
         sleep_time = self._transition_time / self._steps
         offset = 0
 
-        frame_count = 0
         while not self._stop_event.is_set():
             for step in range(self._steps):
                 if self._stop_event.is_set():
                     return
-                tick_start = time.monotonic()
-
-                build_start = time.monotonic()
                 t = step / self._steps
                 rings = {}
                 for ring in range(3):
                     idx = (offset + ring) % num_colors
                     next_idx = (idx + 1) % num_colors
-                    color = self._lerp_color(
-                        self._colors[idx], self._colors[next_idx], t
-                    )
+                    color = self._lerp_color(self._colors[idx], self._colors[next_idx], t)
                     rings[str(ring)] = self._make_solid_ring(color)
                 frame = {"command": "frame", "rings": rings}
-                build_dur = time.monotonic() - build_start
-
-                send_start = time.monotonic()
                 try:
                     future = asyncio.run_coroutine_threadsafe(
-                        self._guarded_send(frame),
-                        self._main_loop,
+                        self._guarded_send(frame), self._main_loop,
                     )
                     future.result(timeout=5.0)
                 except Exception as e:
                     if not self._stopped:
                         self._logger.warning(f"Color cycle send error: {e}")
-                send_dur = time.monotonic() - send_start
-
-                total_dur = time.monotonic() - tick_start
-                frame_count += 1
-                self._logger.debug(
-                    f"FRAME_TIMING,color_cycle,{frame_count},{build_dur*1000:.2f},{send_dur*1000:.2f},{total_dur*1000:.2f},{sleep_time*1000:.2f}"
-                )
-
                 self._stop_event.wait(sleep_time)
             offset = (offset + 1) % num_colors
 
-    def update_colors(self, colors: list):
+    def update_colors(self, colors):
         self._colors = list(colors)
 
     def stop(self):
@@ -522,13 +464,13 @@ class SpotifyViz(Camera, EasyResource):
                 except Exception as e:
                     self.logger.warning(f"Error polling client {i}: {e}")
 
-        # No one is playing — stop the animator if running, let the manager handle fallback
+        # No one is playing — stop animation, let the manager handle fallback
         if playback is None:
             if self._animator is not None:
                 self._animator.stop()
                 self._animator = None
-                self.current_album_image_url = ""  # force re-process on resume
-                self.logger.info("Stopped rotation animator — no playback")
+                self.current_album_image_url = ""
+                self.logger.info("Stopped animator — no playback")
             return
 
         # Extract album art and drive LEDs
@@ -552,12 +494,10 @@ class SpotifyViz(Camera, EasyResource):
         use_sacn = len(all_colors) >= self._sacn_color_threshold
 
         if use_sacn:
-            # Many colors — pixel rotation via sACN
-            # Stop color cycle animator if switching from few-color mode
+            # Many colors — pixel rotation via sACN through Go module
             if self._animator is not None and not isinstance(self._animator, RotationAnimator):
                 self._animator.stop()
                 self._animator = None
-                self.logger.info("Stopped animator — switching to pixel rotation")
 
             self.logger.info(f"Using pixel rotation mode ({len(all_colors)} colors >= {self._sacn_color_threshold} threshold)")
             rings_data = self._sample_circular_slices(album_image)
@@ -582,13 +522,11 @@ class SpotifyViz(Camera, EasyResource):
             # Few colors — 75% color cycle, 25% Chase effect
             use_color_cycle = random.random() < 0.75
 
-            # Stop rotation animator if switching from sACN mode
-            if self._animator is not None and not isinstance(self._animator, ColorCycleAnimator):
-                self._animator.stop()
-                self._animator = None
-                self.logger.info("Stopped animator — switching from pixel rotation")
-
             if use_color_cycle:
+                if self._animator is not None and not isinstance(self._animator, ColorCycleAnimator):
+                    self._animator.stop()
+                    self._animator = None
+
                 dominant_colors = all_colors[:3]
                 while len(dominant_colors) < 3:
                     dominant_colors.append(dominant_colors[0] if dominant_colors else [255, 255, 255])
@@ -644,7 +582,7 @@ class SpotifyViz(Camera, EasyResource):
             )
 
     def _stop_visualization(self):
-        """Stop the visualization scheduler and rotation animator."""
+        """Stop the visualization scheduler and animation."""
         if self._animator is not None:
             self._animator.stop()
             self._animator = None

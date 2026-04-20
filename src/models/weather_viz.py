@@ -2,7 +2,6 @@ from typing import Any, ClassVar, Dict, Mapping, Optional, Sequence, Tuple
 import asyncio
 from datetime import datetime
 from io import BytesIO
-import threading
 
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.triggers.interval import IntervalTrigger
@@ -263,6 +262,7 @@ class WeatherViz(Camera, EasyResource):
         resource._color_cycle_steps = int(config.attributes["color_cycle_steps"]) if "color_cycle_steps" in config.attributes else 40
         resource._color_cycle_time = float(config.attributes["color_cycle_time"]) if "color_cycle_time" in config.attributes else 1.0
         resource._strip_length = int(config.attributes["strip_length"]) if "strip_length" in config.attributes else 144
+        resource._animator = None
 
         resource.logger.info("WeatherViz configured")
         return resource
@@ -283,7 +283,6 @@ class WeatherViz(Camera, EasyResource):
             raise ValueError("led_module must be provided")
         if "weather_sensor" not in config.attributes:
             raise ValueError("weather_sensor must be provided")
-
         return ([config.attributes["led_module"], config.attributes["weather_sensor"]], [])
 
     async def do_command(
