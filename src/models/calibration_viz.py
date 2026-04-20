@@ -153,9 +153,8 @@ class CalibrationViz(Camera, EasyResource):
             self._last_image = self._render_debug_image(active=True)
             return {"status": "success", "offset": self._pixel_offset}
         if cmd == "off":
-            await self.led_module.do_command({"command": "off"})
             self._active = False
-            self._last_image = self._render_debug_image(active=False)
+            self._last_image = None
             return {"status": "success"}
         if cmd == "status":
             return {"active": False, "description": "Calibration pattern", "offset": self._pixel_offset}

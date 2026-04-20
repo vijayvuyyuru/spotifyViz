@@ -91,7 +91,6 @@ class DefaultViz(Camera, EasyResource):
             self._last_image = self._render_debug_image(active=True)
             return {"status": "success"}
         if command.get("command") == "off":
-            await self.led_module.do_command(off_command)
             self._last_image = None
             return {"status": "success"}
         if command.get("command") == "status":
