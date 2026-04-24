@@ -6,9 +6,9 @@ A Viam module that hosts LED visualizer components for a Viam-managed LED box. E
 
 | Model | API | Description |
 |-------|-----|-------------|
-| `vijayapt:spotify-viz:spotify-viz` | `rdk:component:camera` | Drives LEDs from Spotify album art colors. Supports effect mode and per-pixel sACN mode. |
+| `vijayapt:spotify-viz:spotify-viz` | `rdk:component:camera` | Drives LEDs from Spotify album art. Auto-selects Comet Cycle (rich palette), Phased Cycle (3 distinct colors), or Meteor fallback. |
 | `vijayapt:spotify-viz:default-viz` | `rdk:component:camera` | Always-active default LED animation (rainbow comet fallback). |
-| `vijayapt:spotify-viz:weather-viz` | `rdk:component:camera` | Weather-based LED animations from a Viam sensor. |
+| `vijayapt:spotify-viz:weather-viz` | `rdk:component:camera` | Runs the custom WLED `Phased Cycle` effect with weather-driven colors staggered across the 3 rings. |
 | `vijayapt:spotify-viz:viz-manager` | `rdk:service:generic` | Priority-based orchestrator with rotation and quiet hours. |
 | `vijayapt:spotify-viz:calibration-viz` | `rdk:component:camera` | Static calibration pattern for LED strip offset alignment. |
 
@@ -16,14 +16,51 @@ All Camera models return a JPEG debug image via `get_images()` showing their cur
 
 ---
 
+## Prerequisites — Custom WLED Firmware
+
+`spotify-viz` and `weather-viz` drive the LEDs via two **custom WLED effects** that are not in upstream WLED. You must flash your ESP32 with this fork **before** using these visualizers:
+
+**Fork:** https://github.com/vijayvuyyuru/WLED
+
+Effects added by the fork:
+
+| Effect ID | Name | Used by |
+|-----------|------|---------|
+| 220 | Comet Cycle | spotify-viz (rich-palette branch) |
+| 221 | Phased Cycle | spotify-viz (distinct-3-color branch), weather-viz |
+
+Both effects read a per-segment `cbuf` JSON key (array of `[r,g,b]` triples) added to WLED's JSON parser.
+
+### Quick build + flash (ESP32)
+
+```bash
+git clone https://github.com/vijayvuyyuru/WLED.git
+cd WLED
+npm ci && npm run build        # generate required web-UI headers
+pio run -e esp32dev            # compile firmware -> build_output/release/WLED_*_ESP32.bin
+```
+
+Flash over the air via the WLED web UI (`http://<wled-host>/update` → Choose File → `WLED_*_ESP32.bin` → Update). See `AGENTS.md` in the fork for the full build reference.
+
+If you do not flash the fork, both visualizers will send effect IDs WLED does not recognize and the LEDs will not animate as expected.
+
+The `wled-viam` module (the `led_module` dependency referenced below) proxies JSON state to WLED verbatim — no changes needed there to pass through `cbuf`.
+
+---
+
 ## Model vijayapt:spotify-viz:spotify-viz
 
-Polls Spotify playback, extracts colors from album art, and drives LED animations. Supports two modes:
+Polls Spotify playback, extracts colors from album art, and drives LED animations. Automatically selects one of three animations per track based on the album's dominant-color palette:
 
-- **Effect mode** (default) — extracts 3 dominant colors and sends WLED Breathe/Meteor effects via HTTP
-- **sACN mode** — samples the album art as 3 concentric rings of 144 pie-slice sectors and sends per-pixel RGB data via E1.31 sACN, with optional rotation animation
+- **Comet Cycle** (rich palette, `num_colors >= sacn_color_threshold`) — samples the album art as 3 concentric rings of 144 pie-slice sectors, linearly interpolates for smoothness, and runs the custom WLED `Comet Cycle` effect (fx 220) per segment. Each ring rotates its sampled colors on-device.
+- **Phased Cycle** (sparse palette, 3 distinct dominant colors) — sends the 3 colors as a cbuf to the custom WLED `Phased Cycle` effect (fx 221) on each segment with per-segment phase offset, producing staggered color fades across the 3 rings.
+- **Meteor fallback** (sparse palette, colors too similar for Phased Cycle) — one single-color WLED Meteor (fx 76) per segment, with randomized trail lengths per segment so each ring reads distinctly.
 
-The camera output shows album art, color swatches/ring visualization, segment parameters, and track info.
+Distinctness is measured as the minimum pairwise RGB Euclidean distance between the 3 dominant colors; above `color_distinct_min` counts as distinct.
+
+The camera output (available via `get_images()`) is a JPEG showing album art, ring/swatch visualization, effect parameters, and track info.
+
+Both `Comet Cycle` and `Phased Cycle` are custom effects in a forked WLED build — the ESP32 firmware must be flashed with the fork at `https://github.com/vijayvuyyuru/WLED` for these effect IDs to exist.
 
 ### Configuration
 
@@ -36,13 +73,17 @@ The camera output shows album art, color swatches/ring visualization, segment pa
   "client_id": <string>,
   "client_secret": <string>,
   "redirect_uri": <string>,
-  "sacn_mode": <bool>,
-  "sacn_fps": <float>,
+  "sacn_color_threshold": <int>,
   "sacn_saturation": <float>,
   "sacn_gamma": <float>,
   "pixel_offset": <int>,
   "strip_length": <int>,
-  "reverse_strip": <bool>
+  "reverse_strip": <bool>,
+  "comet_speed": <int>,
+  "comet_smoothness": <int>,
+  "phased_speed": <int>,
+  "color_cycle_steps": <int>,
+  "color_distinct_min": <float>
 }
 ```
 
@@ -57,17 +98,21 @@ The camera output shows album art, color swatches/ring visualization, segment pa
 | `client_id` | string | Required | Spotify OAuth client ID | |
 | `client_secret` | string | Required | Spotify OAuth client secret | |
 | `redirect_uri` | string | Required | Spotify OAuth redirect URI | |
-| `sacn_mode` | bool | Optional | Enable per-pixel sACN mode instead of effect mode | false |
-| `sacn_fps` | float | Optional | Frames per second for rotation animation (0 = static) | 0 |
-| `sacn_saturation` | float | Optional | Saturation boost multiplier for sACN pixels | 1.5 |
-| `sacn_gamma` | float | Optional | Gamma correction exponent for sACN pixels | 2.2 |
-| `pixel_offset` | int | Optional | Number of pixels to shift the LED array | 0 |
-| `strip_length` | int | Optional | Number of LEDs per ring | 144 |
-| `reverse_strip` | bool | Optional | Reverse the LED order before applying offset | false |
+| `sacn_color_threshold` | int | Optional | Minimum distinct dominant colors to use Comet Cycle; below this uses Phased Cycle / Meteor | 5 |
+| `sacn_saturation` | float | Optional | Saturation boost multiplier applied to Comet Cycle ring samples | 1.5 |
+| `sacn_gamma` | float | Optional | Gamma correction exponent applied to Comet Cycle ring samples | 2.2 |
+| `pixel_offset` | int | Optional | Number of pixels to shift each ring before sending | 0 |
+| `strip_length` | int | Optional | LEDs per ring (must match WLED segment length) | 144 |
+| `reverse_strip` | bool | Optional | Reverse LED order before applying `pixel_offset` | false |
+| `comet_speed` | int (0–255) | Optional | `sx` slider for Comet Cycle rotation (higher = faster) | 200 |
+| `comet_smoothness` | int | Optional | Downsample→interpolate factor applied to each ring before sending (2 halves effective color resolution for smoother rotation; 1 disables) | 2 |
+| `phased_speed` | int (0–255) | Optional | `sx` slider for Phased Cycle fade speed (higher = faster) | 180 |
+| `color_cycle_steps` | int (2–255) | Optional | `ix` slider for Phased Cycle interpolation step count (higher = smoother fade) | 40 |
+| `color_distinct_min` | float | Optional | Minimum pairwise RGB Euclidean distance required for the Phased Cycle branch; below this falls back to Meteor | 80.0 |
 
 #### Example Configuration
 
-**Effect mode (single account):**
+**Single account, defaults:**
 ```json
 {
   "interval": 7.0,
@@ -79,7 +124,7 @@ The camera output shows album art, color swatches/ring visualization, segment pa
 }
 ```
 
-**sACN mode with rotation (multiple accounts):**
+**Multiple accounts with tuned ring pipeline:**
 ```json
 {
   "interval": 7.0,
@@ -88,12 +133,15 @@ The camera output shows album art, color swatches/ring visualization, segment pa
   "client_id": "your_client_id",
   "client_secret": "your_client_secret",
   "redirect_uri": "https://example.com",
-  "sacn_mode": true,
-  "sacn_fps": 30,
   "pixel_offset": 55,
   "reverse_strip": true,
-  "sacn_saturation": 1.5,
-  "sacn_gamma": 2.2
+  "sacn_saturation": 1.7,
+  "sacn_gamma": 2.2,
+  "comet_speed": 220,
+  "comet_smoothness": 2,
+  "phased_speed": 180,
+  "color_cycle_steps": 40,
+  "color_distinct_min": 80
 }
 ```
 
@@ -101,21 +149,19 @@ The camera output shows album art, color swatches/ring visualization, segment pa
 
 | Command | Description |
 |---------|-------------|
-| `{"command": "off"}` | Stops the visualization scheduler and rotation animator. |
+| `{"command": "off"}` | Stops the visualization scheduler. |
 | `{"command": "on"}` | Restarts the visualization scheduler. |
 | `{"command": "status"}` | Returns `{"active": bool, "description": "...", "album_url": "..."}`. Works even when scheduler is stopped. |
 
-### sACN Mode
+### Ring Sampling
 
-In sACN mode, the album art is sampled as 3 concentric rings:
+For the Comet Cycle branch, the album art is sampled as 3 concentric rings:
 
-- **Ring 0 (outer)** — outer third of the image → sACN universe 1
-- **Ring 1 (middle)** — middle third → sACN universe 2
-- **Ring 2 (inner)** — inner third → sACN universe 3
+- **Ring 0 (outer)** — outer third of the image → WLED segment 0
+- **Ring 1 (middle)** — middle third → WLED segment 1
+- **Ring 2 (inner)** — inner third → WLED segment 2
 
-Each ring is divided into `strip_length` angular sectors. Pixels in each sector are averaged to produce one RGB value per LED. Colors are enhanced with configurable saturation boost and gamma correction.
-
-When `sacn_fps > 0`, a background thread rotates all rings by 1 LED per frame, creating a spinning animation. The thread is torn down on album change (then restarted with new colors) and on module close.
+Each ring is divided into `strip_length` angular sectors. Pixels in each sector are averaged to produce one RGB value per LED, then `sacn_saturation` / `sacn_gamma` are applied, then `reverse_strip` / `pixel_offset` are applied, then `_smooth_ring(factor=comet_smoothness)` downsamples + re-interpolates for smoother motion. The final 144-entry color buffer is sent as the segment's `cbuf`.
 
 ### Multi-Account Behavior
 
@@ -155,7 +201,11 @@ An always-active default LED animation visualizer. Sends a rainbow comet pattern
 
 ## Model vijayapt:spotify-viz:weather-viz
 
-A weather-based LED visualizer that polls a Viam weather sensor and drives 3 LED rings with weather-appropriate Breathe animations. The camera output shows weather data, ring colors, and segment parameters.
+A weather-based LED visualizer that polls a Viam weather sensor and drives 3 LED rings with the custom WLED `Phased Cycle` effect (fx 221). The 3 dominant weather colors are cycled per-segment with a one-color phase offset, so each ring leads the next through the fade.
+
+The camera output shows weather data, ring colors, and effect parameters.
+
+Requires the forked WLED firmware that provides effect ID 221.
 
 ### Configuration
 
@@ -163,15 +213,21 @@ A weather-based LED visualizer that polls a Viam weather sensor and drives 3 LED
 {
   "interval": <float>,
   "led_module": <string>,
-  "weather_sensor": <string>
+  "weather_sensor": <string>,
+  "color_cycle_steps": <int>,
+  "phased_speed": <int>,
+  "strip_length": <int>
 }
 ```
 
-| Name | Type | Inclusion | Description |
-|------|------|-----------|-------------|
-| `interval` | float | Required | Polling interval in seconds |
-| `led_module` | string | Required | Name of the dependent LED generic component |
-| `weather_sensor` | string | Required | Name of the dependent Viam sensor component |
+| Name | Type | Inclusion | Description | Default |
+|------|------|-----------|-------------|---------|
+| `interval` | float | Required | Polling interval in seconds | |
+| `led_module` | string | Required | Name of the dependent LED generic component | |
+| `weather_sensor` | string | Required | Name of the dependent Viam sensor component | |
+| `color_cycle_steps` | int (2–255) | Optional | `ix` slider for Phased Cycle interpolation step count | 40 |
+| `phased_speed` | int (0–255) | Optional | `sx` slider for Phased Cycle fade speed (higher = faster) | 180 |
+| `strip_length` | int | Optional | LEDs per ring (debug/render only; segment length is set on WLED) | 144 |
 
 ### Weather Sensor Contract
 

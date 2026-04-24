@@ -30,13 +30,13 @@ from viam.utils import ValueTypes, from_dm_from_extra
 try:
     from models.led_commands import (
         off_command, find_dependency,
-        FX_CHASE, FX_SOLID,
+        FX_CHASE, FX_SOLID, FX_METEOR,
         comet_cycle_command, phased_cycle_command,
     )
 except ModuleNotFoundError:
     from .led_commands import (
         off_command, find_dependency,
-        FX_CHASE, FX_SOLID,
+        FX_CHASE, FX_SOLID, FX_METEOR,
         comet_cycle_command, phased_cycle_command,
     )
 
@@ -90,8 +90,6 @@ class SpotifyViz(Camera, EasyResource):
     _sacn_saturation: float = 1.5
     _sacn_gamma: float = 2.2
     _comet_speed: int = 200              # sACN mode: 144-pixel album sampling
-    _comet_speed_short: int = 230        # 3-color fallback: tiled bands, snappier
-    _comet_tile_count: int = 8           # 3 colors × 8 tiles = 24-entry cbuf (~6-LED bands)
     _comet_smoothness: int = 2           # >=2 halves source resolution, upsamples linearly
     _phased_speed: int = 180
     _color_cycle_steps: int = 40
@@ -188,22 +186,22 @@ class SpotifyViz(Camera, EasyResource):
         return raw
 
     def generate_do_command(self, dominant_colors: list):
-        """Generate a Chase effect command — one color per ring."""
+        """Generate a Meteor effect command — one single-color comet per ring,
+        with varying trail lengths (ix) per segment so rings read differently.
+        """
         while len(dominant_colors) < 3:
             dominant_colors.append(dominant_colors[0] if dominant_colors else [255, 255, 255])
 
         sx = random.randint(100, 180)
-        ix = random.randint(80, 180)
-
         segments = []
         for i, color in enumerate(dominant_colors[:3]):
             segments.append({
                 "id": i,
-                "fx": FX_CHASE,
+                "fx": FX_METEOR,
                 "col": [color, [0, 0, 0], [0, 0, 0]],
                 "pal": 0,
                 "sx": sx,
-                "ix": ix,
+                "ix": random.randint(60, 220),  # per-segment trail length
             })
 
         return {"on": True, "seg": segments}
@@ -445,26 +443,19 @@ class SpotifyViz(Camera, EasyResource):
                 except Exception as e:
                     self.logger.warning(f"Error sending Phased Cycle payload: {e}")
             else:
-                # Tile 3 colors to get shorter bands than the sACN 144-pixel comet.
-                tiled = dominant_colors * self._comet_tile_count
+                # Fallback: Meteor effect — one single-color comet per ring,
+                # with varying trail lengths so each ring reads distinctly.
                 self.logger.info(
-                    f"Using Comet Cycle fallback (colors too similar; "
-                    f"{len(tiled)}-entry cbuf, sx={self._comet_speed_short})"
+                    f"Using Meteor effect ({len(all_colors)} colors, 3 rings each a single-color comet)"
                 )
-                self._last_image = self._render_low_color_debug_image(
-                    album_image, dominant_colors, all_colors, raw_palette, "Comet Cycle (short)",
+                led_commands = self.generate_do_command(dominant_colors)
+                self._last_image = self._render_debug_image(
+                    album_image, dominant_colors, all_colors, led_commands, raw_palette,
                 )
-                segs = []
-                for seg_id in range(3):
-                    segs.extend(comet_cycle_command(
-                        segment_id=seg_id,
-                        colors=tiled,
-                        speed=self._comet_speed_short,
-                    )["seg"])
                 try:
-                    await self.led_module.do_command({"on": True, "seg": segs})
+                    await self.led_module.do_command(led_commands)
                 except Exception as e:
-                    self.logger.warning(f"Error sending Comet Cycle fallback payload: {e}")
+                    self.logger.warning(f"Error sending Meteor payload: {e}")
 
     def _start_visualization(self):
         """Start the visualization scheduler."""
@@ -516,8 +507,6 @@ class SpotifyViz(Camera, EasyResource):
         resource._sacn_saturation = float(config.attributes["sacn_saturation"]) if "sacn_saturation" in config.attributes else 1.5
         resource._sacn_gamma = float(config.attributes["sacn_gamma"]) if "sacn_gamma" in config.attributes else 2.2
         resource._comet_speed = int(config.attributes["comet_speed"]) if "comet_speed" in config.attributes else 200
-        resource._comet_speed_short = int(config.attributes["comet_speed_short"]) if "comet_speed_short" in config.attributes else 230
-        resource._comet_tile_count = int(config.attributes["comet_tile_count"]) if "comet_tile_count" in config.attributes else 8
         resource._comet_smoothness = int(config.attributes["comet_smoothness"]) if "comet_smoothness" in config.attributes else 2
         resource._phased_speed = int(config.attributes["phased_speed"]) if "phased_speed" in config.attributes else 180
         resource._color_cycle_steps = int(config.attributes["color_cycle_steps"]) if "color_cycle_steps" in config.attributes else 40
@@ -758,16 +747,10 @@ class SpotifyViz(Camera, EasyResource):
         y = padding
         draw.text((info_x, y), f"Effect: {effect_label}", fill=(255, 255, 255))
         y += 22
-        if effect_label.startswith("Phased"):
-            draw.text((info_x, y), f"Speed (sx): {self._phased_speed}", fill=(200, 200, 200))
-            y += 18
-            draw.text((info_x, y), f"Steps: {self._color_cycle_steps}", fill=(200, 200, 200))
-            y += 18
-        else:
-            draw.text((info_x, y), f"Speed (sx): {self._comet_speed_short}", fill=(200, 200, 200))
-            y += 18
-            draw.text((info_x, y), f"Tiles: {self._comet_tile_count}", fill=(200, 200, 200))
-            y += 18
+        draw.text((info_x, y), f"Speed (sx): {self._phased_speed}", fill=(200, 200, 200))
+        y += 18
+        draw.text((info_x, y), f"Steps: {self._color_cycle_steps}", fill=(200, 200, 200))
+        y += 18
         draw.text((info_x, y), f"Dominant colors: {len(cycle_colors)}", fill=(200, 200, 200))
         y += 30
 
