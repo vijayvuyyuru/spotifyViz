@@ -22,11 +22,15 @@ from viam.media.video import NamedImage, CameraMimeType
 from viam.utils import ValueTypes, from_dm_from_extra
 
 try:
-    from models.led_commands import off_command, find_dependency, FX_SOLID, FX_BREATHE
-    from models.spotify_viz import ColorCycleAnimator
+    from models.led_commands import (
+        off_command, find_dependency, FX_SOLID, FX_BREATHE,
+        phased_cycle_command,
+    )
 except ModuleNotFoundError:
-    from .led_commands import off_command, find_dependency, FX_SOLID, FX_BREATHE
-    from .spotify_viz import ColorCycleAnimator
+    from .led_commands import (
+        off_command, find_dependency, FX_SOLID, FX_BREATHE,
+        phased_cycle_command,
+    )
 
 FX_NAMES = {FX_SOLID: "Solid", FX_BREATHE: "Breathe"}
 
@@ -46,9 +50,8 @@ class WeatherViz(Camera, EasyResource):
     _last_image: bytes | None = None
     _last_captured_image: bytes | None = None
     _color_cycle_steps: int = 40
-    _color_cycle_time: float = 1.0
+    _phased_speed: int = 180
     _strip_length: int = 144
-    _animator: ColorCycleAnimator | None = None
 
     # ── Color palette ─────────────────────────────────────────────────
     COLOR_SUNNY: ClassVar[list] = [255, 220, 50]
@@ -136,13 +139,13 @@ class WeatherViz(Camera, EasyResource):
 
         # Header
         y = 15
-        draw.text((20, y), "Weather Viz — Color Cycle", fill=(255, 255, 255))
+        draw.text((20, y), "Weather Viz — Phased Cycle", fill=(255, 255, 255))
         y += 25
         draw.text((20, y), f"{condition} (code {code})", fill=(200, 200, 200))
         y += 20
         draw.text((20, y), f"Category: {category}  |  Temp: {temp}F ({'hot' if hot else 'cold'})", fill=(200, 200, 200))
         y += 18
-        draw.text((20, y), f"Steps: {self._color_cycle_steps}  |  Time: {self._color_cycle_time}s", fill=(200, 200, 200))
+        draw.text((20, y), f"Steps: {self._color_cycle_steps}  |  Speed (sx): {self._phased_speed}", fill=(200, 200, 200))
         y += 30
 
         # Color swatches for the 3 rings
@@ -186,9 +189,6 @@ class WeatherViz(Camera, EasyResource):
             )
 
     def _stop_visualization(self):
-        if self._animator is not None:
-            self._animator.stop()
-            self._animator = None
         if self._scheduler is not None:
             self._scheduler.remove_job("weather_viz_job")
             self._scheduler.shutdown()
@@ -213,20 +213,22 @@ class WeatherViz(Camera, EasyResource):
             colors = self._get_weather_colors(readings)
             self._last_image = self._render_debug_image(readings, colors)
 
-            if self._animator is not None:
-                self._animator.update_colors(colors)
-                self.logger.info("Updated color cycle colors for new weather")
-            else:
-                self._animator = ColorCycleAnimator(
-                    led_module=self.led_module,
+            # Phased Cycle: 3-color cbuf, each segment offset by one index so
+            # rings are staggered in the fade.
+            segs = []
+            for seg_id in range(3):
+                segs.extend(phased_cycle_command(
+                    segment_id=seg_id,
                     colors=colors,
+                    speed=self._phased_speed,
                     steps=self._color_cycle_steps,
-                    transition_time=self._color_cycle_time,
-                    strip_length=self._strip_length,
-                    main_loop=asyncio.get_event_loop(),
-                    logger=self.logger,
-                )
-                self.logger.info(f"Started weather color cycle ({self._color_cycle_steps} steps, {self._color_cycle_time}s)")
+                    phase=seg_id,
+                )["seg"])
+            try:
+                await self.led_module.do_command({"on": True, "seg": segs})
+                self.logger.info(f"Weather Phased Cycle updated (speed={self._phased_speed}, steps={self._color_cycle_steps})")
+            except Exception as e:
+                self.logger.warning(f"Error sending Phased Cycle payload: {e}")
 
             self._last_cache_key = cache_key
             condition = readings.get("condition", "Unknown")
@@ -258,11 +260,9 @@ class WeatherViz(Camera, EasyResource):
 
         resource._last_readings = None
         resource._last_cache_key = None
-        resource._animator = None
         resource._color_cycle_steps = int(config.attributes["color_cycle_steps"]) if "color_cycle_steps" in config.attributes else 40
-        resource._color_cycle_time = float(config.attributes["color_cycle_time"]) if "color_cycle_time" in config.attributes else 1.0
+        resource._phased_speed = int(config.attributes["phased_speed"]) if "phased_speed" in config.attributes else 180
         resource._strip_length = int(config.attributes["strip_length"]) if "strip_length" in config.attributes else 144
-        resource._animator = None
 
         resource.logger.info("WeatherViz configured")
         return resource

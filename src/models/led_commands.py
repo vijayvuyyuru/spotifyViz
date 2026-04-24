@@ -11,6 +11,8 @@ WLED effect IDs used:
   28 = Chase (params: sx=speed, ix=width, col=3 colors)
   76 = Meteor (comet with decaying trail)
   110 = Flow (params: sx=speed, ix=zones)
+  220 = Comet Cycle (custom; reads cbuf, rotates colors)
+  221 = Phased Cycle (custom; reads cbuf, cycles with per-segment phase)
 
 Palette IDs:
   11 = Rainbow
@@ -26,8 +28,13 @@ FX_RAINBOW = 9
 FX_CHASE = 28
 FX_METEOR = 76
 FX_FLOW = 110
+FX_COMET_CYCLE = 220
+FX_PHASED_CYCLE = 221
 
 PAL_RAINBOW = 11
+
+# Firmware caps cbuf at 144 entries (see wled00/json.cpp).
+CBUF_MAX_ENTRIES = 144
 
 
 def find_dependency(dependencies, name, logger=None):
@@ -42,6 +49,46 @@ def find_dependency(dependencies, name, logger=None):
 
 
 off_command = {"command": "off"}
+
+
+def _cbuf(colors):
+    """Format a color list as a cbuf payload (list of [r,g,b] ints), capped at 144."""
+    out = []
+    for rgb in colors[:CBUF_MAX_ENTRIES]:
+        r, g, b = rgb
+        out.append([int(r) & 0xFF, int(g) & 0xFF, int(b) & 0xFF])
+    return out
+
+
+def comet_cycle_command(segment_id, colors, speed=128):
+    """Build a Shape B payload that runs Comet Cycle on one segment.
+    Segment receives the color list via cbuf and rotates 1 color-index per tick."""
+    return {
+        "on": True,
+        "seg": [{
+            "id": segment_id,
+            "fx": FX_COMET_CYCLE,
+            "sx": int(speed) & 0xFF,
+            "cbuf": _cbuf(colors),
+        }],
+    }
+
+
+def phased_cycle_command(segment_id, colors, speed=128, steps=40, phase=0):
+    """Build a Shape B payload that runs Phased Cycle on one segment.
+    sx = dwell per color, ix = interpolation steps, c1 = phase offset."""
+    return {
+        "on": True,
+        "seg": [{
+            "id": segment_id,
+            "fx": FX_PHASED_CYCLE,
+            "sx": int(speed) & 0xFF,
+            "ix": int(steps) & 0xFF,
+            "c1": int(phase) & 0xFF,
+            "cbuf": _cbuf(colors),
+        }],
+    }
+
 
 rainbow_flow_command = {
     "on": True,

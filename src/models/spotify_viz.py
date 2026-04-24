@@ -9,12 +9,9 @@ import spotipy
 from spotipy.oauth2 import SpotifyOAuth
 from PIL import Image, ImageDraw, ImageFilter
 
-import asyncio
 import colorsys
 import math
 import random
-import threading
-import time
 
 
 from typing_extensions import Self
@@ -34,11 +31,13 @@ try:
     from models.led_commands import (
         off_command, find_dependency,
         FX_CHASE, FX_SOLID,
+        comet_cycle_command, phased_cycle_command,
     )
 except ModuleNotFoundError:
     from .led_commands import (
         off_command, find_dependency,
         FX_CHASE, FX_SOLID,
+        comet_cycle_command, phased_cycle_command,
     )
 
 FX_NAMES = {FX_SOLID: "Solid", FX_CHASE: "Chase"}
@@ -50,134 +49,17 @@ def _contrast_color(rgb: tuple) -> tuple:
     return (0, 0, 0) if luminance > 0.5 else (255, 255, 255)
 
 
-class RotationAnimator:
-    """Rotates sACN ring data by 1 LED per tick via do_command to the WLED Go module."""
-
-    def __init__(self, led_module, rings_data, fps, reverse, pixel_offset, main_loop, logger):
-        self._led_module = led_module
-        self._rings = [list(ring) for ring in rings_data]
-        self._fps = fps
-        self._reverse = reverse
-        self._pixel_offset = pixel_offset
-        self._main_loop = main_loop
-        self._logger = logger
-        self._stop_event = threading.Event()
-        self._stopped = False
-        self._thread = threading.Thread(target=self._run, daemon=True)
-        self._thread.start()
-
-    def _advance(self):
-        for ring in self._rings:
-            if self._reverse:
-                ring.insert(0, ring.pop())
-            else:
-                ring.append(ring.pop(0))
-
-    def _build_frame(self):
-        flats = {}
-        for i, ring in enumerate(self._rings):
-            data = list(ring)
-            offset = self._pixel_offset % len(data)
-            data = data[offset:] + data[:offset]
-            flat = []
-            for r, g, b in data:
-                flat.extend([r, g, b])
-            flats[str(i)] = flat
-        return {"command": "frame", "rings": flats}
-
-    async def _guarded_send(self, frame):
-        if self._stopped:
-            return
-        await self._led_module.do_command(frame)
-
-    def _run(self):
-        interval = 1.0 / self._fps
-        while not self._stop_event.is_set():
-            self._advance()
-            frame = self._build_frame()
-            try:
-                future = asyncio.run_coroutine_threadsafe(
-                    self._guarded_send(frame), self._main_loop,
-                )
-                future.result(timeout=5.0)
-            except Exception as e:
-                if not self._stopped:
-                    self._logger.warning(f"Rotation frame send error: {e}")
-            self._stop_event.wait(interval)
-
-    def update_rings(self, rings_data):
-        for i in range(len(self._rings)):
-            self._rings[i] = list(rings_data[i])
-
-    def stop(self):
-        self._stopped = True
-        self._stop_event.set()
-        self._thread.join(timeout=2.0)
-
-
-class ColorCycleAnimator:
-    """Cycles dominant colors across 3 rings via sACN frame commands to the WLED Go module."""
-
-    def __init__(self, led_module, colors, steps, transition_time, strip_length, main_loop, logger):
-        self._led_module = led_module
-        self._colors = list(colors)
-        self._steps = steps
-        self._transition_time = transition_time
-        self._strip_length = strip_length
-        self._main_loop = main_loop
-        self._logger = logger
-        self._stop_event = threading.Event()
-        self._stopped = False
-        self._thread = threading.Thread(target=self._run, daemon=True)
-        self._thread.start()
-
-    @staticmethod
-    def _lerp_color(c1, c2, t):
-        return [int(c1[i] + (c2[i] - c1[i]) * t) for i in range(3)]
-
-    def _make_solid_ring(self, color):
-        return [v for _ in range(self._strip_length) for v in color]
-
-    async def _guarded_send(self, frame):
-        if self._stopped:
-            return
-        await self._led_module.do_command(frame)
-
-    def _run(self):
-        num_colors = len(self._colors)
-        sleep_time = self._transition_time / self._steps
-        offset = 0
-
-        while not self._stop_event.is_set():
-            for step in range(self._steps):
-                if self._stop_event.is_set():
-                    return
-                t = step / self._steps
-                rings = {}
-                for ring in range(3):
-                    idx = (offset + ring) % num_colors
-                    next_idx = (idx + 1) % num_colors
-                    color = self._lerp_color(self._colors[idx], self._colors[next_idx], t)
-                    rings[str(ring)] = self._make_solid_ring(color)
-                frame = {"command": "frame", "rings": rings}
-                try:
-                    future = asyncio.run_coroutine_threadsafe(
-                        self._guarded_send(frame), self._main_loop,
-                    )
-                    future.result(timeout=5.0)
-                except Exception as e:
-                    if not self._stopped:
-                        self._logger.warning(f"Color cycle send error: {e}")
-                self._stop_event.wait(sleep_time)
-            offset = (offset + 1) % num_colors
-
-    def update_colors(self, colors):
-        self._colors = list(colors)
-
-    def stop(self):
-        self._stopped = True
-        self._stop_event.set()
-        self._thread.join(timeout=2.0)
+def _colors_are_distinct(colors, min_distance: float) -> bool:
+    """True iff every pairwise RGB Euclidean distance >= min_distance."""
+    if len(colors) < 2:
+        return False
+    for i in range(len(colors)):
+        for j in range(i + 1, len(colors)):
+            a, b = colors[i], colors[j]
+            d2 = (a[0] - b[0]) ** 2 + (a[1] - b[1]) ** 2 + (a[2] - b[2]) ** 2
+            if d2 < min_distance * min_distance:
+                return False
+    return True
 
 
 class SpotifyViz(Camera, EasyResource):
@@ -205,12 +87,15 @@ class SpotifyViz(Camera, EasyResource):
     _pixel_offset: int = 0
     _strip_length: int = 144
     _reverse_strip: bool = False
-    _sacn_fps: float = 30.0
     _sacn_saturation: float = 1.5
     _sacn_gamma: float = 2.2
+    _comet_speed: int = 200              # sACN mode: 144-pixel album sampling
+    _comet_speed_short: int = 230        # 3-color fallback: tiled bands, snappier
+    _comet_tile_count: int = 8           # 3 colors × 8 tiles = 24-entry cbuf (~6-LED bands)
+    _comet_smoothness: int = 2           # >=2 halves source resolution, upsamples linearly
+    _phased_speed: int = 180
     _color_cycle_steps: int = 40
-    _color_cycle_time: float = 1.0
-    _animator: RotationAnimator | ColorCycleAnimator | None = None
+    _color_distinct_min: float = 80.0    # RGB Euclidean floor for "distinct enough"
 
     def blur_image(self, image: Image.Image, blur_radius: float = 3.0) -> Image.Image:
         return image.filter(ImageFilter.GaussianBlur(radius=blur_radius))
@@ -415,6 +300,32 @@ class SpotifyViz(Camera, EasyResource):
         data = data[offset:] + data[:offset]
         return data
 
+    def _smooth_ring(self, pixel_data: list, factor: int) -> list:
+        """Halve-then-upsample: downsample by `factor`, reinsert via linear
+        interpolation so adjacent LEDs differ by 1/factor of a real sample.
+        Reduces color resolution (real samples = len/factor) but each tick
+        shifts a smaller visible color delta per LED, so rotation reads as
+        smoother. factor=1 returns the input unchanged."""
+        if factor <= 1:
+            return list(pixel_data)
+        n = len(pixel_data)
+        if n < 2:
+            return list(pixel_data)
+        down = pixel_data[::factor]
+        m = len(down)
+        out = []
+        for i in range(m):
+            a = down[i]
+            b = down[(i + 1) % m]
+            for k in range(factor):
+                t = k / factor
+                out.append((
+                    int(a[0] * (1 - t) + b[0] * t),
+                    int(a[1] * (1 - t) + b[1] * t),
+                    int(a[2] * (1 - t) + b[2] * t),
+                ))
+        return out[:n]
+
     def _build_frame_command(self, rings_data: list) -> dict:
         """Build a Shape C sACN frame command from 3 rings of pixel data.
 
@@ -464,13 +375,11 @@ class SpotifyViz(Camera, EasyResource):
                 except Exception as e:
                     self.logger.warning(f"Error polling client {i}: {e}")
 
-        # No one is playing — stop animation, let the manager handle fallback
+        # No one is playing — clear state, let the manager handle fallback
         if playback is None:
-            if self._animator is not None:
-                self._animator.stop()
-                self._animator = None
+            if self.current_album_image_url:
                 self.current_album_image_url = ""
-                self.logger.info("Stopped animator — no playback")
+                self.logger.info("No playback — cleared album cache")
             return
 
         # Extract album art and drive LEDs
@@ -494,78 +403,68 @@ class SpotifyViz(Camera, EasyResource):
         use_sacn = len(all_colors) >= self._sacn_color_threshold
 
         if use_sacn:
-            # Many colors — pixel rotation via sACN through Go module
-            if self._animator is not None and not isinstance(self._animator, RotationAnimator):
-                self._animator.stop()
-                self._animator = None
-
-            self.logger.info(f"Using pixel rotation mode ({len(all_colors)} colors >= {self._sacn_color_threshold} threshold)")
+            # Many colors — Comet Cycle custom effect on each ring
+            self.logger.info(f"Using Comet Cycle ({len(all_colors)} colors >= {self._sacn_color_threshold} threshold)")
             rings_data = self._sample_circular_slices(album_image)
             rings_data = self._enhance_pixels(rings_data, self._sacn_saturation, self._sacn_gamma)
             self._last_image = self._render_sacn_debug_image(album_image, rings_data, raw_palette)
 
-            if self._animator is not None and isinstance(self._animator, RotationAnimator):
-                self._animator.update_rings(rings_data)
-                self.logger.info("Updated rotation rings for new album")
-            else:
-                self._animator = RotationAnimator(
-                    led_module=self.led_module,
-                    rings_data=rings_data,
-                    fps=self._sacn_fps,
-                    reverse=self._reverse_strip,
-                    pixel_offset=self._pixel_offset,
-                    main_loop=asyncio.get_event_loop(),
-                    logger=self.logger,
-                )
-                self.logger.info(f"Started rotation animator at {self._sacn_fps} fps")
+            segs = []
+            for ring_idx, ring_pixels in enumerate(rings_data):
+                transformed = self._apply_strip_transform(ring_pixels)
+                smoothed = self._smooth_ring(transformed, self._comet_smoothness)
+                segs.extend(comet_cycle_command(ring_idx, smoothed, self._comet_speed)["seg"])
+            try:
+                await self.led_module.do_command({"on": True, "seg": segs})
+            except Exception as e:
+                self.logger.warning(f"Error sending Comet Cycle payload: {e}")
         else:
-            # Few colors — 75% color cycle, 25% Chase effect
-            use_color_cycle = random.random() < 0.75
+            # Few colors — choose between Phased Cycle (if 3 distinct) and a
+            # short-tile Comet Cycle fallback (when colors are too similar for
+            # the per-segment stagger to read clearly).
+            dominant_colors = all_colors[:3]
+            while len(dominant_colors) < 3:
+                dominant_colors.append(dominant_colors[0] if dominant_colors else [255, 255, 255])
 
-            if use_color_cycle:
-                if self._animator is not None and not isinstance(self._animator, ColorCycleAnimator):
-                    self._animator.stop()
-                    self._animator = None
-
-                dominant_colors = all_colors[:3]
-                while len(dominant_colors) < 3:
-                    dominant_colors.append(dominant_colors[0] if dominant_colors else [255, 255, 255])
-
-                self.logger.info(f"Using color cycle mode ({len(all_colors)} colors, {self._color_cycle_steps} steps, {self._color_cycle_time}s)")
-                self._last_image = self._render_color_cycle_debug_image(album_image, dominant_colors, all_colors, raw_palette)
-
-                if self._animator is not None and isinstance(self._animator, ColorCycleAnimator):
-                    self._animator.update_colors(dominant_colors)
-                    self.logger.info("Updated color cycle colors for new album")
-                else:
-                    self._animator = ColorCycleAnimator(
-                        led_module=self.led_module,
-                        colors=dominant_colors,
-                        steps=self._color_cycle_steps,
-                        transition_time=self._color_cycle_time,
-                        strip_length=self._strip_length,
-                        main_loop=asyncio.get_event_loop(),
-                        logger=self.logger,
-                    )
-                    self.logger.info(f"Started color cycle animator ({self._color_cycle_steps} steps, {self._color_cycle_time}s)")
-            else:
-                # 25% chance — Chase effect via WLED HTTP
-                if self._animator is not None:
-                    self._animator.stop()
-                    self._animator = None
-                    self.logger.info("Stopped animator — switching to Chase effect")
-
-                self.logger.info(f"Using Chase effect ({len(all_colors)} colors < {self._sacn_color_threshold} threshold)")
-                dominant_colors = all_colors[:3]
-                led_commands = self.generate_do_command(dominant_colors)
-                self.logger.info(f"Sending LED command: {led_commands}")
-                self._last_image = self._render_debug_image(
-                    album_image, dominant_colors, all_colors, led_commands, raw_palette,
+            if _colors_are_distinct(dominant_colors, self._color_distinct_min):
+                self.logger.info(f"Using Phased Cycle (3 distinct colors; {len(all_colors)} dominant)")
+                self._last_image = self._render_low_color_debug_image(
+                    album_image, dominant_colors, all_colors, raw_palette, "Phased Cycle",
                 )
+                segs = []
+                for seg_id in range(3):
+                    segs.extend(phased_cycle_command(
+                        segment_id=seg_id,
+                        colors=dominant_colors,
+                        speed=self._phased_speed,
+                        steps=self._color_cycle_steps,
+                        phase=seg_id,
+                    )["seg"])
                 try:
-                    await self.led_module.do_command(led_commands)
+                    await self.led_module.do_command({"on": True, "seg": segs})
                 except Exception as e:
-                    self.logger.warning(f"Error sending LED command: {e}")
+                    self.logger.warning(f"Error sending Phased Cycle payload: {e}")
+            else:
+                # Tile 3 colors to get shorter bands than the sACN 144-pixel comet.
+                tiled = dominant_colors * self._comet_tile_count
+                self.logger.info(
+                    f"Using Comet Cycle fallback (colors too similar; "
+                    f"{len(tiled)}-entry cbuf, sx={self._comet_speed_short})"
+                )
+                self._last_image = self._render_low_color_debug_image(
+                    album_image, dominant_colors, all_colors, raw_palette, "Comet Cycle (short)",
+                )
+                segs = []
+                for seg_id in range(3):
+                    segs.extend(comet_cycle_command(
+                        segment_id=seg_id,
+                        colors=tiled,
+                        speed=self._comet_speed_short,
+                    )["seg"])
+                try:
+                    await self.led_module.do_command({"on": True, "seg": segs})
+                except Exception as e:
+                    self.logger.warning(f"Error sending Comet Cycle fallback payload: {e}")
 
     def _start_visualization(self):
         """Start the visualization scheduler."""
@@ -582,10 +481,8 @@ class SpotifyViz(Camera, EasyResource):
             )
 
     def _stop_visualization(self):
-        """Stop the visualization scheduler and animation."""
-        if self._animator is not None:
-            self._animator.stop()
-            self._animator = None
+        """Stop the visualization scheduler. LED effects keep running on WLED
+        until something else (e.g. off_command or a new effect) replaces them."""
         if self._scheduler is not None:
             self._scheduler.remove_job("visualization_job")
             self._scheduler.shutdown()
@@ -616,16 +513,19 @@ class SpotifyViz(Camera, EasyResource):
         resource._pixel_offset = int(config.attributes["pixel_offset"]) if "pixel_offset" in config.attributes else 0
         resource._strip_length = int(config.attributes["strip_length"]) if "strip_length" in config.attributes else 144
         resource._reverse_strip = bool(config.attributes["reverse_strip"]) if "reverse_strip" in config.attributes else False
-        resource._sacn_fps = float(config.attributes["sacn_fps"]) if "sacn_fps" in config.attributes else 30.0
         resource._sacn_saturation = float(config.attributes["sacn_saturation"]) if "sacn_saturation" in config.attributes else 1.5
         resource._sacn_gamma = float(config.attributes["sacn_gamma"]) if "sacn_gamma" in config.attributes else 2.2
+        resource._comet_speed = int(config.attributes["comet_speed"]) if "comet_speed" in config.attributes else 200
+        resource._comet_speed_short = int(config.attributes["comet_speed_short"]) if "comet_speed_short" in config.attributes else 230
+        resource._comet_tile_count = int(config.attributes["comet_tile_count"]) if "comet_tile_count" in config.attributes else 8
+        resource._comet_smoothness = int(config.attributes["comet_smoothness"]) if "comet_smoothness" in config.attributes else 2
+        resource._phased_speed = int(config.attributes["phased_speed"]) if "phased_speed" in config.attributes else 180
         resource._color_cycle_steps = int(config.attributes["color_cycle_steps"]) if "color_cycle_steps" in config.attributes else 40
-        resource._color_cycle_time = float(config.attributes["color_cycle_time"]) if "color_cycle_time" in config.attributes else 1.0
+        resource._color_distinct_min = float(config.attributes["color_distinct_min"]) if "color_distinct_min" in config.attributes else 80.0
 
         resource.spotify_clients = []
         resource.active_client_index = None
         resource.current_album_image_url = ""
-        resource._animator = None
 
         resource.logger.info(f"Attempting to authenticate with Spotify ({len(resource.cache_paths)} account(s))")
         for path in resource.cache_paths:
@@ -822,7 +722,8 @@ class SpotifyViz(Camera, EasyResource):
         canvas.save(buf, format="JPEG")
         return buf.getvalue()
 
-    def _render_color_cycle_debug_image(self, album_image: Image.Image, cycle_colors: list, all_colors: list, raw_palette: list = None) -> bytes:
+    def _render_low_color_debug_image(self, album_image: Image.Image, cycle_colors: list,
+                                      all_colors: list, raw_palette: list, effect_label: str) -> bytes:
         album_size = 300
         swatch_area_size = 300
         info_width = 300
@@ -833,48 +734,46 @@ class SpotifyViz(Camera, EasyResource):
         canvas = Image.new("RGB", (total_width, total_height), (30, 30, 30))
         draw = ImageDraw.Draw(canvas)
 
-        # Left: album art
         resized_album = album_image.resize((album_size, album_size))
         canvas.paste(resized_album, (0, padding))
-
         if self._last_track_info:
             draw.text((4, padding + album_size + 4), self._last_track_info[:50], fill=(200, 200, 200))
 
-        # Center: 3 concentric rings showing the cycling colors
+        # 3 concentric rings tinted with the 3 dominant colors
         cx = album_size + padding + swatch_area_size // 2
         cy = padding + swatch_area_size // 2
         ring_radii = [120, 80, 40]
         ring_widths = [35, 35, 35]
         for i, (r, w) in enumerate(zip(ring_radii, ring_widths)):
-            if i < len(cycle_colors):
-                color = tuple(int(c) for c in cycle_colors[i])
-            else:
-                color = (128, 128, 128)
+            color = tuple(int(c) for c in cycle_colors[i]) if i < len(cycle_colors) else (128, 128, 128)
             for offset in range(-w // 2, w // 2):
                 draw.ellipse(
                     [cx - r - offset, cy - r - offset, cx + r + offset, cy + r + offset],
                     outline=color,
                 )
             draw.text((cx - 15, cy - r - 5), f"seg {i}", fill=_contrast_color(color))
+        draw.text((cx - 40, cy - 8), effect_label, fill=(200, 200, 200))
 
-        draw.text((cx - 35, cy - 8), "Color Cycle", fill=(200, 200, 200))
-
-        # Right: info panel
         info_x = album_size + padding + swatch_area_size + padding
         y = padding
-
-        draw.text((info_x, y), "Mode: Color Cycle", fill=(255, 255, 255))
+        draw.text((info_x, y), f"Effect: {effect_label}", fill=(255, 255, 255))
         y += 22
-        draw.text((info_x, y), f"Steps: {self._color_cycle_steps}", fill=(200, 200, 200))
-        y += 18
-        draw.text((info_x, y), f"Transition: {self._color_cycle_time}s", fill=(200, 200, 200))
-        y += 18
-        draw.text((info_x, y), f"Cycle colors: {len(cycle_colors)}", fill=(200, 200, 200))
+        if effect_label.startswith("Phased"):
+            draw.text((info_x, y), f"Speed (sx): {self._phased_speed}", fill=(200, 200, 200))
+            y += 18
+            draw.text((info_x, y), f"Steps: {self._color_cycle_steps}", fill=(200, 200, 200))
+            y += 18
+        else:
+            draw.text((info_x, y), f"Speed (sx): {self._comet_speed_short}", fill=(200, 200, 200))
+            y += 18
+            draw.text((info_x, y), f"Tiles: {self._comet_tile_count}", fill=(200, 200, 200))
+            y += 18
+        draw.text((info_x, y), f"Dominant colors: {len(cycle_colors)}", fill=(200, 200, 200))
         y += 30
 
-        draw.text((info_x, y), "Cycle palette:", fill=(255, 255, 255))
+        draw.text((info_x, y), "Dominant palette:", fill=(255, 255, 255))
         y += 20
-        for i, color in enumerate(cycle_colors):
+        for color in cycle_colors:
             color_tuple = tuple(int(c) for c in color)
             draw.rectangle([info_x, y, info_x + 14, y + 14], fill=color_tuple)
             draw.text((info_x + 20, y), f"[{color[0]}, {color[1]}, {color[2]}]", fill=(200, 200, 200))
@@ -883,7 +782,7 @@ class SpotifyViz(Camera, EasyResource):
         y += 10
         draw.text((info_x, y), f"All colors ({len(all_colors)}):", fill=(255, 255, 255))
         y += 20
-        for i, color in enumerate(all_colors[:10]):
+        for color in all_colors[:10]:
             color_tuple = tuple(int(c) for c in color)
             draw.rectangle([info_x, y, info_x + 14, y + 14], fill=color_tuple)
             draw.text((info_x + 20, y), f"[{color[0]}, {color[1]}, {color[2]}]", fill=(200, 200, 200))
@@ -934,14 +833,16 @@ class SpotifyViz(Camera, EasyResource):
                     fill=(r, g, b),
                 )
 
-        draw.text((ring_cx - 30, ring_cy - 8), "sACN mode", fill=(200, 200, 200))
+        draw.text((ring_cx - 40, ring_cy - 8), "Comet Cycle", fill=(200, 200, 200))
 
         # Right: info panel
         info_x = album_size + padding + ring_area_size + padding
         y = padding
 
-        draw.text((info_x, y), "Mode: sACN", fill=(255, 255, 255))
+        draw.text((info_x, y), "Effect: Comet Cycle", fill=(255, 255, 255))
         y += 22
+        draw.text((info_x, y), f"Speed (sx): {self._comet_speed}", fill=(200, 200, 200))
+        y += 18
         draw.text((info_x, y), f"Pixels: {self._strip_length}", fill=(200, 200, 200))
         y += 18
         draw.text((info_x, y), f"Offset: {self._pixel_offset}", fill=(200, 200, 200))

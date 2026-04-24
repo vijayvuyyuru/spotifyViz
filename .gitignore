@@ -165,6 +165,9 @@ cython_debug/
 
 # Project specific
 test.py
+test_*.json
+diagnose_*.sh
+output.txt
 
 .DS_Store
 led_commands_*.json
